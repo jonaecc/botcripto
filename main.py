@@ -171,9 +171,21 @@ def main():
         try:
             log.info(f"▶ Iniciando bot (intento {reinicios + 1}/{max_reinicios})...")
             bot.run()
-            # Si run() retorna limpiamente (stop() llamado), salir
-            log.info("Bot detenido normalmente.")
-            break
+            # Si run() retorna limpiamente (stop() llamado), salir sin reintentar
+            # run() retornó sin excepción — puede ser fallo de resync o stop() manual
+            # Si no es stop() manual, esperar antes de reintentar
+            reinicios += 1
+            if reinicios < max_reinicios:
+                log.warning(
+                    f"Bot detenido. Reintentando en {espera_reinicio}s "
+                    f"({reinicios}/{max_reinicios})..."
+                )
+                time.sleep(espera_reinicio)
+                bot.is_running = True
+                bot.entry_lock = False
+            else:
+                log.critical("Máximo de reinicios alcanzado. Deteniendo.")
+                break
         except KeyboardInterrupt:
             log.info("Interrupción manual. Cerrando.")
             break
