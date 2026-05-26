@@ -133,6 +133,15 @@ def main():
     log.info(f"  Short:       {cfg.get('use_short', True)}")
     log.info("═" * 60)
 
+    # Mostrar IP pública del servidor (útil para whitelist en Binance)
+    try:
+        import urllib.request
+        ip = urllib.request.urlopen('https://api.ipify.org', timeout=5).read().decode()
+        log.info(f"🌐 IP pública del servidor: {ip}")
+        log.info("   → Agregá esta IP a la whitelist de tu API key en Binance")
+    except Exception as e:
+        log.warning(f"No se pudo obtener IP pública: {e}")
+
     # Import aquí para que los errores de dependencias sean claros
     from live_worker import MLLiveBotWorker
 
