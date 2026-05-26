@@ -1,0 +1,1353 @@
+"""
+╔══════════════════════════════════════════════════════════════════════╗
+║         BEHAVIOR + PRETRIGGER LIVE WORKER  v4                        ║
+║         Gatillo en 15m · Contexto 1D / 4H / 1H · Entrada limit      ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+ARQUITECTURA:
+─────────────────────────────────────────────────────────────────────
+  Cascada de contexto (de mayor a menor temporalidad):
+
+    1D  → contexto macro   (UU / UD / DU / DD)
+    4H  → contexto medio   (UU / UD / DU / DD)
+    1H  → contexto inmediato (UU / UD / DU / DD)
+    15m → GATILLO  (T1 / T2 / T3 / T4)
+
+  Escenario resultante:  T2__UU_DD_UD
+                           ^   ^  ^  ^
+                        gatillo 1D 4H 1H
+
+  Hasta 4 × 64 = 256 combinaciones posibles.
+
+CAMBIOS RESPECTO A v3 (live_worker_2.py):
+  - Gatillo detectado en cierre de vela 15m (antes: 1H)
+  - 1H pasa a ser un nivel de contexto más (igual que 4H y 1D)
+  - Features pretrigger incluyen indicadores 15m + 1H + 4H + 1D
+  - TP/SL desde post_15m del summary (antes: post_1h)
+  - Entrada con orden LIMIT al bid/ask con timeout configurable
+    → elimina deslizamiento de las órdenes market
+  - Tamaño de posición por interés compuesto:
+      pos_nominal = min(balance × margen × leverage, max_pos_size)
+  - Detección de nueva vela: polling cada 5s sobre 15m (antes: 15s/1H)
+  - Caché: 15m, 1H, 4H, 1D  (antes: 1H, 4H, 1D)
+
+INTERFAZ PÚBLICA:
+  Idéntica al worker anterior → la UI no necesita cambios.
+  Alias load_ml_models() → load_behavior_data()
+  Alias _ml_signal()     → _behavior_signal()
+"""
+
+import ccxt
+import os
+import math
+import time
+import pandas as pd
+import pandas_ta as ta
+import numpy as np
+import csv
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from binance.client import Client
+# SecurityManager eliminado — bot de uso personal
+
+
+# ══════════════════════════════════════════════════════════════════
+# PARÁMETROS DEL SISTEMA
+# ══════════════════════════════════════════════════════════════════
+
+FACTOR_TP_DEFAULT    = 3.50   # factor TP óptimo OOS (timeout-driven)
+FACTOR_SL_DEFAULT    = 1.00   # factor SL óptimo OOS
+
+# Escenarios excluidos por WR negativo consistente en OOS
+ESCENARIOS_EXCLUIDOS = [
+    "T3__UD_UU_DU", "T1__UD_UD_UU", "T4__UU_UU_UD",
+    "T2__UU_UU_DU", "T1__DU_UU_UD", "T2__DU_UD_DD",
+    "T1__DU_DD_DU", "T2__UU_UU_DD", "T4__UU_UU_UU",
+    "T1__UU_DD_DD", "T2__DU_UD_UU", "T3__UD_DD_UU",
+]
+
+MIN_N_ESCENARIO    = 5     # mínimo de casos históricos para confiar en TP/SL
+LIMIT_TIMEOUT_SEG  = 30    # segundos para que se llene la orden limit
+LIMIT_OFFSET_PCT   = 0.02  # % de margen sobre bid/ask para asegurar llenado
+
+
+# ══════════════════════════════════════════════════════════════════
+# UTILIDADES
+# ══════════════════════════════════════════════════════════════════
+
+def _sf(val):
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    except Exception:
+        return None
+
+
+# ══════════════════════════════════════════════════════════════════
+# CARGA DE ARCHIVOS BEHAVIOR + PRETRIGGER
+# ══════════════════════════════════════════════════════════════════
+
+def cargar_behavior_data(summary_path: str, setups_path: str) -> tuple:
+    with open(summary_path, encoding="utf-8") as f:
+        summary_raw = json.load(f)
+    summary = summary_raw.get("escenarios", {})
+
+    with open(setups_path, encoding="utf-8") as f:
+        setups_raw = json.load(f)
+    setups = setups_raw.get("escenarios", {})
+
+    return summary, setups
+
+
+# ══════════════════════════════════════════════════════════════════
+# CÁLCULO DE INDICADORES POR TIMEFRAME
+# ══════════════════════════════════════════════════════════════════
+
+def _calcular_indicadores(df: pd.DataFrame, min_velas: int = 55) -> dict:
+    """
+    Calcula ADX, SQZ, EMA, RSI, DI+/DI- sobre cualquier DataFrame OHLCV.
+    Retorna dict con valores actuales, previos y derivadas para detectar giros.
+    Usado para 15m (gatillo), 1H, 4H y 1D (contextos).
+    """
+    result = {}
+    if df is None or len(df) < min_velas:
+        return result
+
+    close = df["close"].astype(float)
+    high  = df["high"].astype(float)
+    low   = df["low"].astype(float)
+
+    # ADX + DI+/DI-
+    adx_df = ta.adx(high, low, close, length=14)
+    if adx_df is not None and not adx_df.empty:
+        adx_col = [c for c in adx_df.columns if c.startswith("ADX_")]
+        dmp_col = [c for c in adx_df.columns if c.startswith("DMP_")]
+        dmn_col = [c for c in adx_df.columns if c.startswith("DMN_")]
+        if adx_col:
+            adx_s = adx_df[adx_col[0]].dropna()
+            if len(adx_s) >= 3:
+                result["adx"]            = float(adx_s.iloc[-1])
+                result["adx_prev"]       = float(adx_s.iloc[-2])
+                result["adx_prev2"]      = float(adx_s.iloc[-3])
+                result["adx_slope"]      = result["adx"]       - result["adx_prev"]
+                result["adx_slope_prev"] = result["adx_prev"]  - result["adx_prev2"]
+                result["adx_accel"]      = result["adx_slope"] - result["adx_slope_prev"]
+        if dmp_col:
+            result["di_plus"]  = _sf(adx_df[dmp_col[0]].iloc[-1])
+        if dmn_col:
+            result["di_minus"] = _sf(adx_df[dmn_col[0]].iloc[-1])
+        if result.get("di_plus") is not None and result.get("di_minus") is not None:
+            result["di_spread"] = result["di_plus"] - result["di_minus"]
+
+    # SQZ Momentum (LazyBear)
+    length      = 20
+    basis       = ta.sma(close, length=length)
+    ma_high_low = (high.rolling(length).max() + low.rolling(length).min()) / 2
+    val         = (ma_high_low + basis) / 2
+    sqz_hist    = ta.linreg(close - val, length=length)
+    if sqz_hist is not None and not sqz_hist.empty:
+        sqz_s = sqz_hist.dropna()
+        if len(sqz_s) >= 3:
+            result["sqz_hist"]      = float(sqz_s.iloc[-1])
+            result["sqz_hist_prev"] = float(sqz_s.iloc[-2])
+            result["sqz_dir"]       = float(sqz_s.iloc[-1]) - float(sqz_s.iloc[-2])
+            result["sqz_dir_prev"]  = float(sqz_s.iloc[-2]) - float(sqz_s.iloc[-3])
+
+    # RSI
+    rsi = ta.rsi(close, length=14)
+    if rsi is not None and not rsi.empty:
+        result["rsi"] = _sf(rsi.iloc[-1])
+
+    # EMAs y distancias
+    last_close = float(close.iloc[-1])
+    for ema_len, key in [(20, "ema20"), (55, "ema55"), (200, "ema200")]:
+        ema = ta.ema(close, length=ema_len)
+        if ema is not None and not ema.empty:
+            ema_val = float(ema.iloc[-1])
+            result[key] = ema_val
+            if ema_val > 0:
+                result[f"{key}_dist"] = (last_close - ema_val) / ema_val
+
+    # ATR normalizado
+    atr = ta.atr(high, low, close, length=14)
+    if atr is not None and not atr.empty:
+        atr_val = _sf(atr.iloc[-1])
+        result["atr"] = atr_val
+        if atr_val and last_close > 0:
+            result["atr_norm"] = atr_val / last_close
+
+    result["close"] = last_close
+    return result
+
+
+# ══════════════════════════════════════════════════════════════════
+# CLASIFICACIÓN DE CÓDIGO DE RÉGIMEN (UU / UD / DU / DD)
+# ══════════════════════════════════════════════════════════════════
+
+def _clasificar_codigo(ind: dict) -> str:
+    """
+    Primer carácter = ADX slope (U = subiendo, D = bajando)
+    Segundo carácter = SQZ dir  (U = subiendo, D = bajando)
+    """
+    adx_up = (ind.get("adx_slope", 0) or 0) > 0
+    sqz_up = (ind.get("sqz_dir",   0) or 0) > 0
+    return ("U" if adx_up else "D") + ("U" if sqz_up else "D")
+
+
+# ══════════════════════════════════════════════════════════════════
+# DETECCIÓN DE GATILLO T1 / T2 / T3 / T4  (en 15m)
+# ══════════════════════════════════════════════════════════════════
+
+def _detectar_gatillo(ind_15m: dict) -> str | None:
+    """
+    Detecta el tipo de gatillo en la vela 15m actual.
+
+    T1 — SQZ gira positivo  AND ADX gira negativo   → Reversión
+    T2 — ADX gira positivo  AND SQZ gira positivo   → Impulso confirmado   (no T1)
+    T3 — ADX positivo       AND SQZ gira negativo   → Agotamiento          (no T1/T2)
+    T4 — SQZ negativo       AND ADX gira negativo   → Continuación bajista (no T1/T2/T3)
+    """
+    adx_slope      = ind_15m.get("adx_slope",      0) or 0
+    adx_slope_prev = ind_15m.get("adx_slope_prev", 0) or 0
+    sqz_dir        = ind_15m.get("sqz_dir",        0) or 0
+    sqz_dir_prev   = ind_15m.get("sqz_dir_prev",   0) or 0
+    sqz_hist       = ind_15m.get("sqz_hist",       0) or 0
+
+    adx_gira_pos = (adx_slope > 0) and (adx_slope_prev <= 0)
+    adx_gira_neg = (adx_slope < 0) and (adx_slope_prev >= 0)
+    sqz_gira_pos = (sqz_dir   > 0) and (sqz_dir_prev   <= 0)
+    sqz_gira_neg = (sqz_dir   < 0) and (sqz_dir_prev   >= 0)
+
+    if sqz_gira_pos and adx_gira_neg:
+        return "T1"
+    if adx_gira_pos and sqz_gira_pos:
+        return "T2"
+    if adx_slope > 0 and sqz_gira_neg:
+        return "T3"
+    if sqz_hist < 0 and adx_gira_neg:
+        return "T4"
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════
+# FEATURES PRETRIGGER
+# ══════════════════════════════════════════════════════════════════
+
+def _extraer_features_pretrigger(ind_15m: dict, ind_1h: dict,
+                                  ind_4h: dict, ind_1d: dict,
+                                  df_15m: pd.DataFrame) -> dict:
+    """
+    Construye el dict de features para evaluar la condición pretrigger.
+    Espejo exacto del pretrigger_setup_finder_v3.py.
+    """
+    dip = _sf(ind_15m.get("di_plus"))
+    dim = _sf(ind_15m.get("di_minus"))
+
+    # Estadísticas de las 10 velas 15m previas al gatillo
+    ret_pre = pend_pre = rango_pre = vol_pre = None
+    if df_15m is not None and len(df_15m) >= 11:
+        pre = df_15m["close"].astype(float).iloc[-11:-1]  # 10 velas anteriores
+        hi  = df_15m["high"].astype(float).iloc[-11:-1]
+        lo  = df_15m["low"].astype(float).iloc[-11:-1]
+        if len(pre) >= 2 and float(pre.iloc[0]) > 0:
+            ret_pre   = _sf((float(pre.iloc[-1]) - float(pre.iloc[0])) / float(pre.iloc[0]) * 100)
+            rets_1    = pre.pct_change().dropna()
+            vol_pre   = _sf(float(rets_1.std()) * 100) if len(rets_1) > 1 else None
+            rango_pre = _sf(float((hi.max() - lo.min()) / float(pre.iloc[0])) * 100)
+            try:
+                y = pre.values.astype(float)
+                x = np.arange(len(y), dtype=float)
+                slope = np.polyfit(x, y, 1)[0]
+                pend_pre = _sf(slope / float(pre.iloc[-1]) * 100) if float(pre.iloc[-1]) > 0 else None
+            except Exception:
+                pass
+
+    return {
+        # 15m — gatillo
+        "adx":            _sf(ind_15m.get("adx")),
+        "adx_slope":      _sf(ind_15m.get("adx_slope")),
+        "adx_accel":      _sf(ind_15m.get("adx_accel")),
+        "sqz_hist":       _sf(ind_15m.get("sqz_hist")),
+        "sqz_dir":        _sf(ind_15m.get("sqz_dir")),
+        "ema55_dist":     _sf(ind_15m.get("ema55_dist")),
+        "ema20_dist":     _sf(ind_15m.get("ema20_dist")),
+        "di_plus":        dip,
+        "di_minus":       dim,
+        "di_spread":      (dip - dim) if (dip is not None and dim is not None) else None,
+        "rsi":            _sf(ind_15m.get("rsi")),
+        "atr_norm":       _sf(ind_15m.get("atr_norm")),
+        # 1H — contexto inmediato superior
+        "adx_1h":         _sf(ind_1h.get("adx")),
+        "adx_slope_1h":   _sf(ind_1h.get("adx_slope")),
+        "sqz_hist_1h":    _sf(ind_1h.get("sqz_hist")),
+        "ema55_dist_1h":  _sf(ind_1h.get("ema55_dist")),
+        "rsi_1h":         _sf(ind_1h.get("rsi")),
+        # 4H — contexto medio
+        "adx_4h":         _sf(ind_4h.get("adx")),
+        "sqz_hist_4h":    _sf(ind_4h.get("sqz_hist")),
+        "ema55_dist_4h":  _sf(ind_4h.get("ema55_dist")),
+        # 1D — contexto macro
+        "ema55_dist_1d":  _sf(ind_1d.get("ema55_dist")),
+        "adx_1d":         _sf(ind_1d.get("adx")),
+        # Pre-gatillo — últimas 10 velas 15m
+        "ret_pre":        ret_pre,
+        "rango_pre":      rango_pre,
+        "pendiente_pre":  pend_pre,
+        "vol_pre":        vol_pre,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════
+# EVALUACIÓN DE CONDICIÓN PRETRIGGER
+# ══════════════════════════════════════════════════════════════════
+
+def _check_pretrigger(features: dict, esc_data: dict) -> tuple[bool, str]:
+    hallazgos = esc_data.get("hallazgos", []) or []
+    if not hallazgos:
+        return True, "sin_condicion"
+
+    h0     = hallazgos[0]
+    feat   = h0.get("feature", "")
+    op     = h0.get("operador", ">=")
+    umbral = h0.get("umbral", 0)
+    val    = features.get(feat)
+
+    if val is None:
+        return True, "dato_faltante"
+
+    cumple = (val >= umbral) if op == ">=" else (val <= umbral)
+    if cumple:
+        return True, f"ok (feat={feat}, lift={h0.get('lift', 0):.2f})"
+    return False, f"fail (feat={feat})"
+
+
+# ══════════════════════════════════════════════════════════════════
+# TP / SL DESDE EL SUMMARY  (post_15m — sin lookahead)
+# ══════════════════════════════════════════════════════════════════
+
+def _get_tp_sl_summary(escenario_key: str, summary: dict,
+                        direccion: str,
+                        factor_tp: float,
+                        factor_sl: float) -> tuple[float, float] | None:
+    """
+    Calcula TP y SL desde los promedios históricos del summary (post_15m).
+    Retorna (tp_pct, sl_pct) o None si no hay datos suficientes.
+    Fallback: (0.8, 0.4) — valores conservadores para 15m.
+    """
+    esc   = summary.get(escenario_key, {}) or {}
+    post  = esc.get("post_15m", {}) or {}
+    mfe_u = post.get("mfe_up_medio_pct")
+    mfe_d = post.get("mfe_down_medio_pct")
+    n     = post.get("n", 0)
+
+    if mfe_u is None or mfe_d is None or n < MIN_N_ESCENARIO:
+        return (0.8, 0.4)   # fallback conservador
+
+    mfe_u = float(mfe_u)
+    mfe_d = float(mfe_d)
+
+    if mfe_u <= 0 or mfe_d <= 0:
+        return (0.8, 0.4)
+
+    if direccion == "LONG":
+        tp = max(mfe_u * factor_tp, 0.10)
+        sl = max(mfe_d * factor_sl, 0.05)
+    else:
+        tp = max(mfe_d * factor_tp, 0.10)
+        sl = max(mfe_u * factor_sl, 0.05)
+
+    return min(round(tp, 4), 8.0), min(round(sl, 4), 3.0)
+
+
+# ══════════════════════════════════════════════════════════════════
+# WORKER PRINCIPAL
+# ══════════════════════════════════════════════════════════════════
+
+class MLLiveBotWorker:
+    """
+    Worker de trading que implementa la cascada v4:
+        1D → 4H → 1H (contexto) → 15m (gatillo)
+
+    Interfaz pública idéntica al worker anterior — la UI no cambia.
+    """
+
+    def __init__(
+        self,
+        api_key,
+        secret_key,
+        symbol,
+        leverage,
+        margen,
+        max_pos,
+        tp,
+        sl,
+        log_callback,
+        models_dir: str = "./models",
+        model_prefix: str = "ethusdt",
+        confidence_thr: float = 0.75,   # conservado por compatibilidad
+        use_short: bool = True,
+        use_backtest_tp: bool = False,  # conservado por compatibilidad
+        ui_ref=None,
+        demo_mode: bool = False,
+        **kwargs,
+    ):
+        # ── Conexión ───────────────────────────────────────────────
+        self.api_key    = api_key
+        self.secret_key = secret_key
+
+        raw = symbol.upper().replace(" ", "")
+        if "/" in raw:
+            base, quote = raw.split("/")
+            self.symbol = f"{base}/{quote}:USDT"
+        else:
+            base = raw.replace("USDT", "")
+            self.symbol = f"{base}/USDT:USDT"
+
+        # ── Riesgo ────────────────────────────────────────────────
+        self.leverage     = int(leverage)
+        self.margen_usado = float(margen) / 100 if float(margen) > 1 else float(margen)
+        self.max_pos_size = float(max_pos)
+        self.use_short    = use_short
+        self.demo_mode    = bool(demo_mode)
+
+        # Factores TP/SL (se actualizan desde UI en el loop)
+        self.factor_tp = float(tp)
+        self.factor_sl = float(sl)
+
+        # ── Behavior + pretrigger ─────────────────────────────────
+        self.models_dir   = models_dir
+        self.model_prefix = model_prefix
+        self.escenarios_excluidos = set(ESCENARIOS_EXCLUIDOS)
+        self.summary     = {}
+        self.setups      = {}
+        self._strategy_loaded = False
+        # Conservados por compatibilidad con versiones anteriores y la UI
+        self.detail           = {}
+        self.confidence_thr   = confidence_thr
+        self.use_backtest_tp  = use_backtest_tp
+        self._last_closed_candle_ts = None
+
+
+        # ── Estado y circuit breaker ──────────────────────────────
+        self.capital_inicio_dia     = 0.0
+        self.ultimo_dia_reset       = None
+        self.max_daily_loss_pct     = 0.05
+        self.max_consecutive_losses = 6
+        self.daily_pnl              = 0.0
+        self.loss_streak            = 0
+        self.is_paused              = False
+        self.is_running             = False
+        self.max_balance_historico  = 0.0
+
+        # ── Comunicación y persistencia ───────────────────────────
+        self.log              = log_callback
+        self.exchange         = None
+        self.client           = None
+        self.posicion_actual  = None
+        self.cache_balance    = 0.0
+        self.ui_ref           = ui_ref
+        self.state_file       = "bot_state_v4.json"
+        self.entry_lock       = False
+        self.lock_time        = None
+        self.last_5m_timestamp = None
+
+        # Caché de DataFrames (15m = gatillo, 1H/4H/1D = contextos)
+        self._df_cache = {"15m": None, "1h": None, "4h": None, "1d": None}
+
+    # ──────────────────────────────────────────────────────────────
+    # UTILIDADES
+    # ──────────────────────────────────────────────────────────────
+
+    def get_clean_symbol(self):
+        return self.symbol.replace("/", "").split(":")[0]
+
+    # ──────────────────────────────────────────────────────────────
+    # CARGA DE DATOS
+    # ──────────────────────────────────────────────────────────────
+
+    def load_behavior_data(self) -> bool:
+        try:
+            base   = Path(self.models_dir)
+            prefix = self.model_prefix.lower()
+            subdir = base / prefix
+
+            summary_candidates = [
+                subdir / f"behavior_{prefix}_v4_summary.json",
+                subdir / f"behavior_{prefix}_summary.json",
+                base   / f"behavior_{prefix}_v4_summary.json",
+                base   / f"behavior_{prefix}_summary.json",
+                base   / f"behavior_{prefix}usdt_v4_summary.json",
+            ]
+            setups_candidates = [
+                subdir / f"pretrigger_{prefix}_v3_setups.json",
+                subdir / f"pretrigger_{prefix}_setups.json",
+                base   / f"pretrigger_{prefix}_v3_setups.json",
+                base   / f"pretrigger_{prefix}_setups.json",
+                base   / f"pretrigger_{prefix}usdt_setups.json",
+            ]
+
+            summary_path = next((p for p in summary_candidates if p.exists()), None)
+            setups_path  = next((p for p in setups_candidates  if p.exists()), None)
+
+            if summary_path is None:
+                self.log.error(
+                    f"❌ No se encontró behavior summary en '{base}/'. "
+                    f"Archivos buscados: {[p.name for p in summary_candidates]}"
+                )
+                return False
+
+            if setups_path is None:
+                self.log.error(
+                    f"❌ No se encontró pretrigger setups en '{base}/'. "
+                    f"Archivos buscados: {[p.name for p in setups_candidates]}"
+                )
+                return False
+
+            self.summary, self.setups = cargar_behavior_data(
+                str(summary_path), str(setups_path)
+            )
+
+            n_cond    = sum(1 for v in self.setups.values() if v.get("hallazgos"))
+            n_excl    = len(self.escenarios_excluidos)
+            n_activos = sum(
+                1 for k in self.setups
+                if k not in self.escenarios_excluidos and self.setups[k].get("hallazgos")
+            )
+
+            self.log.success(
+                f"📊 v4 cargado | Summary: {len(self.summary)} escenarios | "
+                f"Setups: {len(self.setups)} ({n_cond} con condición, "
+                f"{n_excl} excluidos, {n_activos} activos) | "
+                f"summary={summary_path.name}"
+            )
+            self._strategy_loaded = True
+            return True
+
+        except Exception as e:
+            self.log.error(f"❌ Error cargando behavior data v4: {e}")
+            self._strategy_loaded = False
+            return False
+
+    # Alias de compatibilidad con la UI
+    def load_ml_models(self) -> bool:
+        return self.load_behavior_data()
+
+    def load_strategy_files(self) -> bool:
+        return self.load_behavior_data()
+
+    # ──────────────────────────────────────────────────────────────
+    # SEÑAL BEHAVIOR v4  (gatillo 15m, contexto 1H/4H/1D)
+    # ──────────────────────────────────────────────────────────────
+
+    def _behavior_signal(self) -> tuple:
+        """
+        Evalúa si hay señal en la vela 15m recién cerrada.
+        Retorna (signal, tp_pct, sl_pct, escenario_key) donde:
+          signal = 'buy' | 'sell' | None
+        """
+        if not self._strategy_loaded:
+            self.log.warning("⚠️ Datos no cargados. Recargando...")
+            if not self.load_behavior_data():
+                return None, None, None, None
+
+        df_15m = self._df_cache.get("15m")
+        df_1h  = self._df_cache.get("1h")
+        df_4h  = self._df_cache.get("4h")
+        df_1d  = self._df_cache.get("1d")
+
+        if df_15m is None or len(df_15m) < 55:
+            return None, None, None, None
+        if df_1h  is None or len(df_1h)  < 55:
+            return None, None, None, None
+        if df_4h  is None or len(df_4h)  < 55:
+            return None, None, None, None
+
+        # Calcular indicadores en cada TF
+        ind_15m = _calcular_indicadores(df_15m, min_velas=55)
+        ind_1h  = _calcular_indicadores(df_1h,  min_velas=55)
+        ind_4h  = _calcular_indicadores(df_4h,  min_velas=55)
+        ind_1d  = _calcular_indicadores(df_1d,  min_velas=30) if df_1d is not None else {}
+
+        if not ind_15m or "adx_slope" not in ind_15m:
+            return None, None, None, None
+
+        # Detectar gatillo en 15m
+        gatillo = _detectar_gatillo(ind_15m)
+        if gatillo is None:
+            return None, None, None, None
+
+        # Clasificar códigos de contexto
+        cod_1d  = _clasificar_codigo(ind_1d)  if ind_1d  else "DD"
+        cod_4h  = _clasificar_codigo(ind_4h)  if ind_4h  else "DD"
+        cod_1h  = _clasificar_codigo(ind_1h)  if ind_1h  else "DD"
+
+        escenario_key = f"{gatillo}__{cod_1d}_{cod_4h}_{cod_1h}"
+
+        self.log.info(
+            f"🔍 Gatillo {gatillo} | 15m:{_clasificar_codigo(ind_15m)} "
+            f"1H:{cod_1h} 4H:{cod_4h} 1D:{cod_1d} → {escenario_key}"
+        )
+
+        # ¿Escenario excluido?
+        if escenario_key in self.escenarios_excluidos:
+            self.log.info(f"⏭️  Excluido: {escenario_key}")
+            return None, None, None, None
+
+        # ¿Tiene setup pretrigger?
+        esc_data = self.setups.get(escenario_key)
+        if esc_data is None:
+            self.log.info(f"⏭️  Sin setup para {escenario_key}")
+            return None, None, None, None
+
+        direccion = str(esc_data.get("direccion", "LONG")).upper()
+
+        if direccion == "SHORT" and not self.use_short:
+            self.log.info("⏭️  SHORT desactivado")
+            return None, None, None, None
+
+        # Evaluar condición pretrigger
+        features = _extraer_features_pretrigger(ind_15m, ind_1h, ind_4h, ind_1d, df_15m)
+        passed, razon = _check_pretrigger(features, esc_data)
+
+        if not passed:
+            self.log.info(f"⏭️  Pretrigger no cumplido: {razon}")
+            return None, None, None, None
+
+        # TP/SL desde summary post_15m
+        tp_pct, sl_pct = _get_tp_sl_summary(
+            escenario_key, self.summary, direccion,
+            self.factor_tp, self.factor_sl
+        )
+
+        signal = "buy" if direccion == "LONG" else "sell"
+
+        self.log.success(
+            f"✅ Señal {direccion} | {escenario_key} | "
+            f"TP={tp_pct:.2f}% SL={sl_pct:.2f}% | {razon}"
+        )
+        return signal, tp_pct, sl_pct, escenario_key
+
+    # Alias de compatibilidad
+    def _ml_signal(self, ts_actual=None) -> tuple:
+        signal, tp_pct, sl_pct, _ = self._behavior_signal()
+        return signal, tp_pct, sl_pct
+
+    def _strategy_signal(self):
+        return self._behavior_signal()
+
+    # ──────────────────────────────────────────────────────────────
+    # PERSISTENCIA
+    # ──────────────────────────────────────────────────────────────
+
+    def save_internal_state(self):
+        state = {
+            "posicion_actual"   : self.posicion_actual,
+            "daily_pnl"         : self.daily_pnl,
+            "ultimo_dia_reset"  : str(self.ultimo_dia_reset),
+            "capital_inicio_dia": self.capital_inicio_dia,
+            "loss_streak"       : self.loss_streak,
+            "is_paused"         : self.is_paused,
+            "lock_time"         : self.lock_time.isoformat() if self.lock_time else None,
+            "max_balance_hist"  : self.max_balance_historico,
+        }
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.state_file)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=4)
+
+    def load_internal_state(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.state_file)
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+            self.posicion_actual        = None   # siempre se resincroniza
+            self.daily_pnl              = state.get("daily_pnl", 0.0)
+            self.capital_inicio_dia     = state.get("capital_inicio_dia", 0.0)
+            self.loss_streak            = state.get("loss_streak", 0)
+            self.entry_lock             = False
+            self.is_paused              = state.get("is_paused", False)
+            self.max_balance_historico  = state.get("max_balance_hist", 0.0)
+            lock_str = state.get("lock_time")
+            self.lock_time = (
+                datetime.fromisoformat(lock_str)
+                if lock_str and lock_str != "None" else None
+            )
+            date_str = state.get("ultimo_dia_reset")
+            if date_str and date_str != "None":
+                self.ultimo_dia_reset = datetime.strptime(date_str, "%Y-%m-%d").date()
+            self.log.success("📂 Estado v4 cargado.")
+        except Exception as e:
+            self.log.error(f"Error cargando estado: {e}")
+
+    def logger_csv(self, event, details, pnl=None, balance=None, indicators=None):
+        file_exists = os.path.isfile("bot_v4_log.csv")
+        with open("bot_v4_log.csv", mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["Timestamp", "Evento", "Detalles", "PnL_Neto", "Balance", "Indicadores"])
+            writer.writerow([datetime.now(timezone.utc), event, details, pnl, balance, indicators])
+
+    def log_trade_export(self, action, side, qty, entry_price, exit_price=None, pnl=None, scenario=None):
+        export_dir = "export"
+        os.makedirs(export_dir, exist_ok=True)
+        filepath    = os.path.join(export_dir, "trades_v4_log.csv")
+        file_exists = os.path.isfile(filepath)
+        with open(filepath, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["Timestamp", "Symbol", "Action", "Side", "Qty",
+                                  "Entry_Price", "Exit_Price", "PnL_Neto", "Balance", "Scenario"])
+            writer.writerow([
+                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                self.symbol, action.upper(), side.upper(), qty,
+                entry_price, exit_price or "", pnl or "",
+                self.cache_balance, scenario or "",
+            ])
+
+    # ──────────────────────────────────────────────────────────────
+    # CONEXIÓN Y DATOS DE MERCADO
+    # ──────────────────────────────────────────────────────────────
+
+    def sync_market_precision(self):
+        try:
+            markets = self.exchange.load_markets()
+            if self.symbol in markets:
+                self.log.success(f"📈 Precision synced: {self.symbol}")
+                return True
+            self.log.error(f"❌ Símbolo no encontrado: {self.symbol}")
+            return False
+        except Exception as e:
+            self.log.error(f"Error sync precision: {e}")
+            return False
+
+    def resync_session(self):
+        try:
+            self.exchange = ccxt.binanceusdm({
+                "apiKey"         : self.api_key,
+                "secret"         : self.secret_key,
+                "enableRateLimit": True,
+                "options"        : {
+                    "defaultType"              : "future",
+                    "adjustForTimeDifference"  : True,
+                    "recvWindow"               : 10000,
+                },
+            })
+            self.client = Client(self.api_key, self.secret_key, testnet=False)
+
+            if not self.sync_market_precision():
+                return False
+
+            symbol_clean = self.get_clean_symbol()
+
+            if not self.posicion_actual:
+                try:
+                    self.client.futures_change_position_mode(dualSidePosition=False)
+                except Exception as e:
+                    if "-4067" not in str(e) and "No need to change" not in str(e):
+                        self.log.warning(f"Position Mode: {e}")
+
+            try:
+                self.client.futures_change_margin_type(symbol=symbol_clean, marginType="ISOLATED")
+            except Exception:
+                pass
+
+            try:
+                self.client.futures_change_leverage(symbol=symbol_clean, leverage=self.leverage)
+                self.log.info(f"⚙️ Leverage: {self.leverage}x")
+            except Exception as e:
+                if "-4161" not in str(e):
+                    self.log.warning(f"Leverage: {e}")
+
+            balance_data = self.client.futures_account_balance()
+            total_usdt   = next((float(b["balance"]) for b in balance_data if b["asset"] == "USDT"), 0.0)
+            self.cache_balance = total_usdt
+
+            if self.max_balance_historico == 0:
+                self.max_balance_historico = total_usdt
+
+            now_date = datetime.now(timezone.utc).date()
+            if self.ultimo_dia_reset is None or now_date > self.ultimo_dia_reset:
+                if total_usdt > 0:
+                    self.capital_inicio_dia = total_usdt
+                    self.ultimo_dia_reset   = now_date
+                    self.daily_pnl          = 0.0
+                    if self.is_paused:
+                        self.is_paused = False
+
+            self.log.success("✅ Sesión sincronizada (v4 — gatillo 15m).")
+            return True
+
+        except Exception as e:
+            self.log.error(f"resync_session failed: {e}")
+            return False
+
+    def fetch_ohlcv_df(self, tf: str, limit: int = 300) -> pd.DataFrame | None:
+        for attempt in range(3):
+            try:
+                bars = self.exchange.fetch_ohlcv(self.symbol, timeframe=tf, limit=limit)
+                df   = pd.DataFrame(bars, columns=["ts", "open", "high", "low", "close", "vol"])
+                df   = df.iloc[:-1].copy()   # descarta vela en formación
+                if df.empty:
+                    return None
+                df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+                df = df.set_index("ts", drop=False)
+                df["ts"] = (df.index.view("int64") // 10**6).astype("int64")
+                return df
+            except Exception as e:
+                if attempt < 2:
+                    time.sleep(2)
+                else:
+                    self.log.error(f"Error fetching {tf} tras 3 intentos: {e}")
+        return None
+
+    def fetch_confirmed_data_with_cache(self, tf: str, limit: int = 300):
+        """
+        Descarga OHLCV, guarda el DF en caché y retorna dict
+        {current, prev, prev2} compatible con monitor_position y UI.
+        """
+        df = self.fetch_ohlcv_df(tf, limit)
+        if df is None or len(df) < 3:
+            return None
+
+        # Guardar DF completo para el motor de señal
+        self._df_cache[tf] = df.copy()
+
+        # Indicadores mínimos para UI y monitor_position
+        df = df.copy()
+        df["EMA_55"]  = ta.ema(df["close"].astype(float), length=55)
+        df["EMA_200"] = ta.ema(df["close"].astype(float), length=200)
+        df["ATR"]     = ta.atr(df["high"].astype(float), df["low"].astype(float),
+                               df["close"].astype(float), length=14)
+
+        adx_df = ta.adx(df["high"].astype(float), df["low"].astype(float),
+                        df["close"].astype(float), length=14)
+        if adx_df is not None and not adx_df.empty:
+            adx_col = [c for c in adx_df.columns if "ADX_" in c]
+            if adx_col:
+                df["ADX"]       = adx_df[adx_col[0]]
+                df["ADX_SLOPE"] = df["ADX"].diff()
+
+        length      = 20
+        basis       = ta.sma(df["close"].astype(float), length=length)
+        ma_high_low = (df["high"].astype(float).rolling(length).max() +
+                       df["low"].astype(float).rolling(length).min()) / 2
+        val         = (ma_high_low + basis) / 2
+        df["SQZ_HIST"] = ta.linreg(df["close"].astype(float) - val, length=length)
+        df["SQZ_DIR"]  = df["SQZ_HIST"].diff()
+
+        if df["EMA_55"].notna().any():
+            df["PRICE_EMA55_DIST"] = ((df["close"].astype(float) - df["EMA_55"]) /
+                                      df["EMA_55"])
+
+        return {"current": df.iloc[-1], "prev": df.iloc[-2], "prev2": df.iloc[-3]}
+
+    def fetch_market_state(self):
+        """
+        Descarga los 4 timeframes. 15m es el gatillo; 1H/4H/1D son contextos.
+        """
+        data   = {}
+        limits = {"15m": 400, "1h": 300, "4h": 200, "1d": 100}
+        for tf in ["15m", "1h", "4h", "1d"]:
+            val = self.fetch_confirmed_data_with_cache(tf, limit=limits[tf])
+            if val is None:
+                self.log.warning(f"⚠️ Datos {tf} no disponibles.")
+            data[tf] = val
+        return data
+
+    # ──────────────────────────────────────────────────────────────
+    # AUDITORÍA Y CIRCUIT BREAKER
+    # ──────────────────────────────────────────────────────────────
+
+    def audit_persistence(self):
+        try:
+            symbol_clean = self.get_clean_symbol()
+            pos_info     = self.client.futures_position_information(symbol=symbol_clean)
+            active_pos   = next((p for p in pos_info if float(p["positionAmt"]) != 0), None)
+
+            if active_pos:
+                open_orders = []
+                try:
+                    open_orders = self.client.futures_get_open_algo_orders(symbol=symbol_clean)
+                except Exception:
+                    pass
+
+                has_sl = has_tp = False
+                for o in open_orders:
+                    o_type = o.get("orderType") or o.get("type", "")
+                    is_ro  = str(o.get("reduceOnly", "")).lower() == "true"
+                    if is_ro:
+                        if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                            has_sl = True
+                        if o_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
+                            has_tp = True
+
+                if not self.posicion_actual:
+                    self.log.warning("⚠️ Sincronizando posición externa...")
+                    pos_amt = float(active_pos["positionAmt"])
+                    side    = "buy" if pos_amt > 0 else "sell"
+                    entry_p = float(active_pos["entryPrice"])
+                    sl_p = tp_p = entry_p
+                    for o in open_orders:
+                        o_type = o.get("orderType") or o.get("type", "")
+                        trig   = _sf(o.get("triggerPrice") or o.get("stopPrice") or o.get("price"))
+                        if trig is None:
+                            continue
+                        if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                            sl_p = trig
+                        elif o_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
+                            tp_p = trig
+
+                    self.posicion_actual = {
+                        "qty"         : abs(pos_amt),
+                        "side"        : side,
+                        "entry_price" : entry_p,
+                        "sl_precio"   : sl_p,
+                        "tp_precio"   : tp_p,
+                        "max_alcanzado": entry_p,
+                        "entry_balance": self.cache_balance,
+                    }
+                    self.save_internal_state()
+
+                if not (has_sl and has_tp):
+                    pos_check  = self.client.futures_position_information(symbol=symbol_clean)
+                    still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
+                    if still_open and self.posicion_actual:
+                        self.log.warning("❗ Re-sincronizando protecciones...")
+                        self.set_protections(
+                            self.posicion_actual["side"], self.posicion_actual["qty"],
+                            self.posicion_actual["sl_precio"], self.posicion_actual["tp_precio"],
+                        )
+            else:
+                if self.posicion_actual:
+                    self.log.success("📉 Posición cerrada externamente. Limpiando.")
+                    self.posicion_actual = None
+                    self.save_internal_state()
+
+        except Exception as e:
+            self.log.error(f"Error auditoría: {e}")
+
+    def _manage_circuit_breaker(self):
+        try:
+            balance_data   = self.client.futures_account_balance()
+            balance_actual = next((float(b["balance"]) for b in balance_data if b["asset"] == "USDT"), 0.0)
+            self.cache_balance = balance_actual
+
+            if balance_actual > self.max_balance_historico:
+                self.max_balance_historico = balance_actual
+
+            if self.max_balance_historico > 0:
+                dd = (self.max_balance_historico - balance_actual) / self.max_balance_historico
+                if dd >= 0.05:
+                    self.is_paused = True
+                    self.lock_time = datetime.now(timezone.utc)
+                    self.log.critical(f"🛑 CIRCUIT BREAKER: DD {dd:.2%} desde pico ${self.max_balance_historico:.2f}")
+                    self.save_internal_state()
+
+        except Exception as e:
+            self.log.error(f"Error Circuit Breaker: {e}")
+
+    # ──────────────────────────────────────────────────────────────
+    # PROTECCIONES SL / TP EN EL EXCHANGE
+    # ──────────────────────────────────────────────────────────────
+
+    def set_protections(self, side, qty, sl_precio_input, tp_precio_input):
+        try:
+            symbol_clean = self.get_clean_symbol()
+            opp_side     = "SELL" if side == "buy" else "BUY"
+            ticker       = self.exchange.fetch_ticker(self.symbol)
+            last_price   = ticker["last"]
+
+            sl_price = float(sl_precio_input)
+            tp_price = float(tp_precio_input)
+
+            # Sanidad: ajustar si los precios cruzaron el mercado
+            if side == "buy":
+                if sl_price >= last_price: sl_price = last_price * 0.999
+                if tp_price <= last_price: tp_price = last_price * 1.001
+            else:
+                if sl_price <= last_price: sl_price = last_price * 1.001
+                if tp_price >= last_price: tp_price = last_price * 0.999
+
+            sl_p = self.exchange.price_to_precision(self.symbol, sl_price)
+            tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
+
+            try:
+                self.client.futures_cancel_all_algo_open_orders(symbol=symbol_clean)
+            except Exception:
+                pass
+
+            self.client.futures_create_algo_order(
+                symbol=symbol_clean, side=opp_side, type="STOP_MARKET",
+                triggerPrice=str(sl_p), closePosition=True, workingType="CONTRACT_PRICE",
+            )
+            self.client.futures_create_algo_order(
+                symbol=symbol_clean, side=opp_side, type="TAKE_PROFIT_MARKET",
+                triggerPrice=str(tp_p), closePosition=True, workingType="CONTRACT_PRICE",
+            )
+            self.log.success(f"🛡️ Protecciones | SL: {sl_p} | TP: {tp_p}")
+            return True
+
+        except Exception as e:
+            self.log.error(f"Error protecciones: {e}")
+            return False
+
+    # ──────────────────────────────────────────────────────────────
+    # CÁLCULO DE TAMAÑO DE POSICIÓN (interés compuesto + cap)
+    # ──────────────────────────────────────────────────────────────
+
+    def _calcular_qty(self, price: float) -> float:
+        """
+        pos_nominal = min(balance × margen × leverage, max_pos_size)
+        qty         = pos_nominal / price
+        """
+        pos_nominal = min(
+            self.cache_balance * self.margen_usado * self.leverage,
+            self.max_pos_size
+        )
+        qty = self.exchange.amount_to_precision(self.symbol, pos_nominal / price)
+        return float(qty)
+
+    # ──────────────────────────────────────────────────────────────
+    # ENTRADA CON ORDEN LIMIT
+    # ──────────────────────────────────────────────────────────────
+
+    def execute_entry(self, side: str, price: float,
+                      tp_pct: float, sl_pct: float,
+                      scenario: str | None = None) -> bool:
+        """
+        Abre posición con orden LIMIT al bid/ask actual + offset mínimo.
+        Si no se llena en LIMIT_TIMEOUT_SEG segundos → cancela y devuelve False.
+        Esto elimina el deslizamiento de las órdenes market.
+        """
+        try:
+            # Sincronizar balance
+            try:
+                balance_data       = self.client.futures_account_balance()
+                total_usdt         = next((float(b["balance"]) for b in balance_data if b["asset"] == "USDT"), 0.0)
+                self.cache_balance = total_usdt
+            except Exception as e:
+                self.log.warning(f"Balance sync: {e}")
+
+            # Precio limit: bid para LONG (compramos del vendedor), ask para SHORT
+            ob         = self.exchange.fetch_order_book(self.symbol, limit=5)
+            if side == "buy":
+                # Limit ligeramente sobre el mejor ask para asegurar llenado rápido
+                limit_price = float(ob["asks"][0][0]) * (1 + LIMIT_OFFSET_PCT / 100)
+            else:
+                limit_price = float(ob["bids"][0][0]) * (1 - LIMIT_OFFSET_PCT / 100)
+
+            limit_price_str = self.exchange.price_to_precision(self.symbol, limit_price)
+            qty             = self._calcular_qty(limit_price)
+
+            if qty <= 0:
+                self.log.error("❌ Qty = 0. Abortando entrada.")
+                return False
+
+            self.log.info(
+                f"📤 Orden LIMIT {'LONG' if side=='buy' else 'SHORT'} | "
+                f"precio={limit_price_str} | qty={qty} | "
+                f"nominal=${qty * limit_price:.2f}"
+            )
+
+            order = self.exchange.create_order(
+                self.symbol, "limit", side, qty, float(limit_price_str),
+                params={"timeInForce": "GTC"}
+            )
+            order_id = order["id"]
+
+            # Esperar llenado durante LIMIT_TIMEOUT_SEG
+            filled_qty   = 0.0
+            fill_price   = limit_price
+            deadline     = time.time() + LIMIT_TIMEOUT_SEG
+            check_every  = 3  # segundos entre consultas
+
+            while time.time() < deadline:
+                time.sleep(check_every)
+                try:
+                    o = self.exchange.fetch_order(order_id, self.symbol)
+                except Exception:
+                    break
+
+                status     = o.get("status", "")
+                filled_qty = float(o.get("filled", 0) or 0)
+
+                if status == "closed" or filled_qty >= float(qty) * 0.95:
+                    fill_price = float(o.get("average") or o.get("price") or limit_price)
+                    break
+
+                if status in ("canceled", "expired", "rejected"):
+                    self.log.warning(f"⚠️ Orden limit {status}.")
+                    return False
+
+            # Si no se llenó completamente, cancelar
+            if filled_qty < float(qty) * 0.95:
+                try:
+                    self.exchange.cancel_order(order_id, self.symbol)
+                except Exception:
+                    pass
+                self.log.warning(
+                    f"⏱️ Timeout limit ({LIMIT_TIMEOUT_SEG}s) — "
+                    f"llenado {filled_qty:.4f}/{qty}. Señal descartada."
+                )
+                return False
+
+            # Calcular precios de SL y TP
+            if side == "buy":
+                sl_precio = fill_price * (1 - sl_pct / 100)
+                tp_precio = fill_price * (1 + tp_pct / 100)
+            else:
+                sl_precio = fill_price * (1 + sl_pct / 100)
+                tp_precio = fill_price * (1 - tp_pct / 100)
+
+            self.posicion_actual = {
+                "qty"          : filled_qty,
+                "side"         : side,
+                "entry_price"  : fill_price,
+                "sl_precio"    : sl_precio,
+                "tp_precio"    : tp_precio,
+                "tp_pct"       : tp_pct,
+                "sl_pct"       : sl_pct,
+                "scenario"     : scenario,
+                "max_alcanzado": fill_price,
+                "be_activated" : False,
+                "entry_balance": self.cache_balance,
+            }
+
+            ok = self.set_protections(side, filled_qty, sl_precio, tp_precio)
+            if not ok:
+                self.log.critical("🚨 FALLO SL/TP post-entrada → cerrando posición")
+                try:
+                    opp = "sell" if side == "buy" else "buy"
+                    self.exchange.create_order(self.symbol, "market", opp, filled_qty,
+                                               params={"reduceOnly": True})
+                except Exception as e2:
+                    self.log.error(f"Error cierre emergencia: {e2}")
+                self.posicion_actual = None
+                self.entry_lock      = False
+                return False
+
+            self.lock_time = datetime.now(timezone.utc)
+            self.log.success(
+                f"✅ LIMIT llenada {'LONG' if side=='buy' else 'SHORT'} | "
+                f"fill={fill_price:.4f} | qty={filled_qty} | "
+                f"SL={sl_precio:.4f} | TP={tp_precio:.4f} | {scenario or ''}"
+            )
+            self.log_trade_export("ENTRY", side, filled_qty, fill_price, scenario=scenario)
+            self.save_internal_state()
+            return True
+
+        except Exception as e:
+            self.entry_lock = False
+            self.log.error(f"Error execute_entry: {e}")
+            return False
+
+    # ──────────────────────────────────────────────────────────────
+    # MONITOR DE POSICIÓN ABIERTA
+    # ──────────────────────────────────────────────────────────────
+
+    def monitor_position(self, r15):
+        """
+        Monitorea la posición usando datos 15m.
+        El cierre lo maneja el SL/TP en el exchange.
+        Detecta cierre externo y actualiza el estado.
+        """
+        try:
+            if not self.posicion_actual:
+                return
+
+            pos   = self.posicion_actual
+            side  = pos["side"]
+            entry = float(pos["entry_price"])
+
+            # MFE tracking
+            if side == "buy":
+                if float(r15["current"]["high"]) > pos["max_alcanzado"]:
+                    pos["max_alcanzado"] = float(r15["current"]["high"])
+            else:
+                if float(r15["current"]["low"]) < pos["max_alcanzado"]:
+                    pos["max_alcanzado"] = float(r15["current"]["low"])
+
+            symbol_clean = self.get_clean_symbol()
+            pos_info     = self.client.futures_position_information(symbol=symbol_clean)
+            active_pos   = next((p for p in pos_info if float(p["positionAmt"]) != 0), None)
+
+            if not active_pos:
+                # Posición cerrada (SL, TP o cierre manual)
+                try:
+                    self.client.futures_cancel_all_algo_open_orders(symbol=symbol_clean)
+                except Exception:
+                    pass
+
+                precio_salida = float(r15["current"]["close"])
+                pnl_bruto     = (
+                    (precio_salida - entry) * pos["qty"] if side == "buy"
+                    else (entry - precio_salida) * pos["qty"]
+                )
+                costos   = entry * pos["qty"] * 0.0009   # aprox 2 lados
+                pnl_neto = pnl_bruto - costos
+
+                self.daily_pnl += pnl_neto
+
+                if pnl_neto > 0:
+                    self.loss_streak = 0
+                else:
+                    self.loss_streak += 1
+
+                self.log.success(f"📉 Posición cerrada | PnL: ${pnl_neto:.4f} | racha SL: {self.loss_streak}")
+                self.log_trade_export(
+                    "EXIT", side, pos["qty"], entry, precio_salida, pnl_neto,
+                    scenario=pos.get("scenario")
+                )
+                self._manage_circuit_breaker()
+                self.posicion_actual = None
+                self.entry_lock      = False
+                self.save_internal_state()
+
+        except Exception as e:
+            self.log.error(f"Error monitor_position: {e}")
+
+    # ──────────────────────────────────────────────────────────────
+    # LOOP PRINCIPAL
+    # ──────────────────────────────────────────────────────────────
+
+    def run(self):
+        self.is_running = True
+
+        self.load_internal_state()
+
+        if not self.load_behavior_data():
+            self.log.error(
+                f"❌ No se pudo cargar la estrategia v4. "
+                f"Verifica que existan JSON en '{self.models_dir}/' "
+                f"con prefijo '{self.model_prefix}' y versión v4/v3."
+            )
+            return
+
+        if not self.resync_session():
+            self.log.error("❌ Fallo crítico en sincronización.")
+            return
+
+        while self.is_running:
+            try:
+                self.audit_persistence()
+
+                # ── Circuit breaker / cooldown ─────────────────────
+                if self.is_paused and self.lock_time:
+                    ahora = datetime.now(timezone.utc)
+                    horas = (ahora - self.lock_time).total_seconds() / 3600
+                    if horas < 12:
+                        if int(time.time()) % 60 == 0:
+                            self.log.warning(f"⏳ Cooldown activo. Faltan {12 - horas:.1f} hs.")
+                        time.sleep(10)
+                        continue
+                    self.log.success("🔓 Cooldown completado. Reanudando.")
+                    self.is_paused = False
+                    self.lock_time = None
+                    self.save_internal_state()
+                elif self.is_paused:
+                    time.sleep(30)
+                    continue
+
+                # ── Sincronizar parámetros desde UI ───────────────
+                if self.ui_ref:
+                    try:
+                        new_lev = int(self.ui_ref.ent_lev.get())
+                        mar_val = float(self.ui_ref.ent_mar.get().replace(",", "."))
+                        self.margen_usado = mar_val / 100 if mar_val > 1 else mar_val
+                        self.max_pos_size = float(self.ui_ref.ent_max.get().replace(",", "."))
+                        self.factor_tp    = float(self.ui_ref.ent_tp.get().replace(",", "."))
+                        self.factor_sl    = float(self.ui_ref.ent_sl.get().replace(",", "."))
+
+                        if new_lev != self.leverage:
+                            self.leverage = new_lev
+                            try:
+                                self.client.futures_change_leverage(
+                                    symbol=self.get_clean_symbol(), leverage=self.leverage
+                                )
+                                self.log.success(f"🔄 Leverage → {self.leverage}x")
+                            except Exception as e:
+                                if "-4161" not in str(e):
+                                    self.log.warning(f"Leverage: {e}")
+                    except Exception:
+                        pass
+
+                # ── Datos de mercado ───────────────────────────────
+                market_data = self.fetch_market_state()
+                r15 = market_data.get("15m")
+                r1h = market_data.get("1h")
+                r4h = market_data.get("4h")
+
+                if r15 is None or r1h is None or r4h is None:
+                    self.log.warning("⏳ Esperando datos completos (15m/1H/4H)...")
+                    time.sleep(5)
+                    continue
+
+                # ── Detección de nueva vela 15m ────────────────────
+                nueva_vela_15m   = False
+                current_15m_ts   = int(r15["current"]["ts"])
+                if self.last_5m_timestamp is None:
+                    self.last_5m_timestamp = current_15m_ts - 1
+                elif current_15m_ts > self.last_5m_timestamp:
+                    nueva_vela_15m          = True
+                    self.last_5m_timestamp = current_15m_ts
+
+                # ── Actualización de estado en UI ──────────────────
+                current_price = float(r15["current"]["close"])
+                adx_v         = float(r15["current"].get("ADX",       0) or 0)
+                trend_ok      = bool(r15["current"]["close"] > (r15["current"].get("EMA_55", 0) or 0))
+                momentum_ok   = bool((r15["current"].get("SQZ_DIR",   0) or 0) > 0)
+                adx_ok        = adx_v > 20
+
+                dist_ema = 0.0
+                ema55_v  = float(r15["current"].get("EMA_55", 0) or 0)
+                if ema55_v > 0:
+                    dist_ema = (current_price - ema55_v) / ema55_v * 100
+
+                self.log.update_state({
+                    "price"      : current_price,
+                    "balance"    : self.cache_balance,
+                    "pnl"        : self.daily_pnl,
+                    "trend_ok"   : trend_ok,
+                    "adx_ok"     : adx_ok,
+                    "adx_val"    : round(adx_v, 2),
+                    "momentum_ok": momentum_ok,
+                    "dist_ema_1h": round(dist_ema, 2),
+                    "dist_ok"    : abs(dist_ema) > 0.3,
+                })
+
+                # ── Lógica principal ───────────────────────────────
+                if self.posicion_actual:
+                    self.monitor_position(r15)
+
+                elif nueva_vela_15m and not self.entry_lock:
+                    signal, tp_pct, sl_pct, escenario = self._behavior_signal()
+
+                    if signal:
+                        self.entry_lock = True
+                        self.log.success(
+                            f"📡 Señal {'LONG' if signal=='buy' else 'SHORT'} "
+                            f"| {escenario} | iniciando orden limit..."
+                        )
+                        ok = self.execute_entry(
+                            signal,
+                            current_price,   # referencia; el método usa order book real
+                            tp_pct or 0.8,
+                            sl_pct or 0.4,
+                            scenario=escenario,
+                        )
+                        if not ok:
+                            self.entry_lock = False
+
+                # El gatillo es 15m — polling cada 5s es suficiente
+                time.sleep(5)
+
+            except Exception as e:
+                self.log.error(f"Error ciclo principal: {e}")
+                time.sleep(10)
+
+    def stop(self):
+        self.is_running = False

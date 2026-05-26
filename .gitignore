@@ -1,0 +1,18 @@
+# IMPORTANTE: config.json contiene tus API keys — nunca lo subas a GitHub público
+config.json
+
+# Estado interno del bot
+bot_state_v4.json
+
+# Logs y exports
+*.csv
+export/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+venv/
+.venv/
