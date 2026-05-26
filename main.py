@@ -92,12 +92,19 @@ def cargar_config(path: str = "config.json") -> dict:
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
 
+    # Las API keys pueden venir de variables de entorno (Railway)
+    # y tienen prioridad sobre config.json
+    if os.environ.get("BINANCE_API_KEY"):
+        cfg["api_key"] = os.environ["BINANCE_API_KEY"]
+    if os.environ.get("BINANCE_SECRET_KEY"):
+        cfg["secret_key"] = os.environ["BINANCE_SECRET_KEY"]
+
     required = ["api_key", "secret_key", "symbol", "leverage",
                 "margen_pct", "max_pos_size", "factor_tp", "factor_sl",
                 "models_dir"]
     missing = [k for k in required if not cfg.get(k)]
     if missing:
-        print(f"ERROR: Faltan campos obligatorios en config.json: {missing}")
+        print(f"ERROR: Faltan campos obligatorios en config.json o variables de entorno: {missing}")
         sys.exit(1)
 
     return cfg
