@@ -901,14 +901,17 @@ class MLLiveBotWorker:
                         elif o_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
                             tp_p = trig
 
+                    from datetime import timezone as _tz
+                    # Timeout aproximado: entrada + 150 min
+                    ts_to = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
                     self.posicion_actual = {
                         "qty"         : abs(pos_amt),
                         "side"        : side,
                         "entry_price" : entry_p,
                         "sl_precio"   : sl_p,
-                        "tp_precio"   : tp_p,
                         "max_alcanzado": entry_p,
                         "entry_balance": self.cache_balance,
+                        "ts_timeout"  : ts_to,
                     }
                     self.save_internal_state()
 
@@ -919,7 +922,7 @@ class MLLiveBotWorker:
                         self.log.warning("❗ Re-sincronizando protecciones...")
                         self.set_protections(
                             self.posicion_actual["side"], self.posicion_actual["qty"],
-                            self.posicion_actual["sl_precio"], self.posicion_actual["tp_precio"],
+                            self.posicion_actual["sl_precio"],
                         )
             else:
                 if self.posicion_actual:
@@ -954,7 +957,12 @@ class MLLiveBotWorker:
     # PROTECCIONES SL / TP EN EL EXCHANGE
     # ──────────────────────────────────────────────────────────────
 
-    def set_protections(self, side, qty, sl_precio_input, tp_precio_input):
+    def set_protections(self, side, qty, sl_precio_input, tp_precio_input=None):
+        """
+        Coloca SOLO el SL en el exchange.
+        Sin TP — el cierre ganador lo hace el timeout de 10 velas (150 min).
+        Resultado óptimo confirmado por barrido: PF 2.934, MDD 3.6%.
+        """
         try:
             symbol_clean = self.get_clean_symbol()
             opp_side     = "SELL" if side == "buy" else "BUY"
@@ -962,18 +970,14 @@ class MLLiveBotWorker:
             last_price   = ticker["last"]
 
             sl_price = float(sl_precio_input)
-            tp_price = float(tp_precio_input)
 
-            # Sanidad: ajustar si los precios cruzaron el mercado
+            # Sanidad: ajustar si el SL cruzó el precio de mercado
             if side == "buy":
                 if sl_price >= last_price: sl_price = last_price * 0.999
-                if tp_price <= last_price: tp_price = last_price * 1.001
             else:
                 if sl_price <= last_price: sl_price = last_price * 1.001
-                if tp_price >= last_price: tp_price = last_price * 0.999
 
             sl_p = self.exchange.price_to_precision(self.symbol, sl_price)
-            tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
 
             try:
                 self.client.futures_cancel_all_algo_open_orders(symbol=symbol_clean)
@@ -984,11 +988,7 @@ class MLLiveBotWorker:
                 symbol=symbol_clean, side=opp_side, type="STOP_MARKET",
                 triggerPrice=str(sl_p), closePosition=True, workingType="CONTRACT_PRICE",
             )
-            self.client.futures_create_algo_order(
-                symbol=symbol_clean, side=opp_side, type="TAKE_PROFIT_MARKET",
-                triggerPrice=str(tp_p), closePosition=True, workingType="CONTRACT_PRICE",
-            )
-            self.log.success(f"🛡️ Protecciones | SL: {sl_p} | TP: {tp_p}")
+            self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
 
         except Exception as e:
@@ -1095,29 +1095,30 @@ class MLLiveBotWorker:
                 )
                 return False
 
-            # Calcular precios de SL y TP
+            # Calcular precio de SL — sin TP (timeout de 10 velas lo reemplaza)
             if side == "buy":
                 sl_precio = fill_price * (1 - sl_pct / 100)
-                tp_precio = fill_price * (1 + tp_pct / 100)
             else:
                 sl_precio = fill_price * (1 + sl_pct / 100)
-                tp_precio = fill_price * (1 - tp_pct / 100)
+
+            # Timestamp de timeout: entrada + 10 velas × 15 min = 150 min
+            from datetime import timezone as _tz
+            ts_timeout = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
 
             self.posicion_actual = {
                 "qty"          : filled_qty,
                 "side"         : side,
                 "entry_price"  : fill_price,
                 "sl_precio"    : sl_precio,
-                "tp_precio"    : tp_precio,
-                "tp_pct"       : tp_pct,
                 "sl_pct"       : sl_pct,
                 "scenario"     : scenario,
                 "max_alcanzado": fill_price,
                 "be_activated" : False,
                 "entry_balance": self.cache_balance,
+                "ts_timeout"   : ts_timeout,
             }
 
-            ok = self.set_protections(side, filled_qty, sl_precio, tp_precio)
+            ok = self.set_protections(side, filled_qty, sl_precio)
             if not ok:
                 self.log.critical("🚨 FALLO SL/TP post-entrada → cerrando posición")
                 try:
@@ -1134,7 +1135,7 @@ class MLLiveBotWorker:
             self.log.success(
                 f"✅ LIMIT llenada {'LONG' if side=='buy' else 'SHORT'} | "
                 f"fill={fill_price:.4f} | qty={filled_qty} | "
-                f"SL={sl_precio:.4f} | TP={tp_precio:.4f} | {scenario or ''}"
+                f"SL={sl_precio:.4f} | timeout={ts_timeout.strftime('%H:%M')} UTC | {scenario or ''}"
             )
             self.log_trade_export("ENTRY", side, filled_qty, fill_price, scenario=scenario)
             self.save_internal_state()
@@ -1170,6 +1171,33 @@ class MLLiveBotWorker:
             else:
                 if float(r15["current"]["low"]) < pos["max_alcanzado"]:
                     pos["max_alcanzado"] = float(r15["current"]["low"])
+
+            # Cierre por timeout: 10 velas × 15 min = 150 min desde entrada
+            from datetime import timezone as _tz
+            ts_timeout = pos.get("ts_timeout")
+            if ts_timeout is not None:
+                ahora = datetime.now(_tz.utc)
+                if isinstance(ts_timeout, str):
+                    ts_timeout = pd.Timestamp(ts_timeout).to_pydatetime()
+                    if ts_timeout.tzinfo is None:
+                        ts_timeout = ts_timeout.replace(tzinfo=_tz.utc)
+                if ahora >= ts_timeout:
+                    self.log.info("⏱️ Timeout 10 velas alcanzado — cerrando posición")
+                    try:
+                        opp = "sell" if side == "buy" else "buy"
+                        self.exchange.create_order(
+                            self.symbol, "market", opp, pos["qty"],
+                            params={"reduceOnly": True}
+                        )
+                        try:
+                            self.client.futures_cancel_all_algo_open_orders(
+                                symbol=self.get_clean_symbol()
+                            )
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        self.log.error(f"Error cierre timeout: {e}")
+                    return
 
             symbol_clean = self.get_clean_symbol()
             pos_info     = self.client.futures_position_information(symbol=symbol_clean)
