@@ -13,3 +13,6 @@ __pycache__/
 .env
 venv/
 .venv/
+
+# Archivos grandes de analisis (solo para backtest local, no para produccion)
+models/ethusdt/behavior_clean_train_detail.json
