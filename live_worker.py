@@ -883,19 +883,22 @@ class MLLiveBotWorker:
             if active_pos:
                 open_orders = []
                 try:
-                    open_orders = self.client.futures_get_open_algo_orders(symbol=symbol_clean)
+                    # GET /fapi/v1/algoOpenOrders — único endpoint válido para algo orders
+                    result = self.client._request_futures_api(
+                        'get', 'algoOpenOrders', True,
+                        data={"symbol": symbol_clean}
+                    )
+                    open_orders = result if isinstance(result, list) else result.get("orders", [])
                 except Exception:
                     pass
 
-                has_sl = has_tp = False
+                has_sl = False
                 for o in open_orders:
                     o_type = o.get("orderType") or o.get("type", "")
-                    is_ro  = str(o.get("reduceOnly", "")).lower() == "true"
-                    if is_ro:
-                        if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
-                            has_sl = True
-                        if o_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
-                            has_tp = True
+                    # Las algo orders con closePosition=true no tienen reduceOnly=true,
+                    # se identifican solo por el tipo
+                    if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                        has_sl = True
 
                 if not self.posicion_actual:
                     self.log.warning("⚠️ Sincronizando posición externa...")
@@ -927,7 +930,7 @@ class MLLiveBotWorker:
                     }
                     self.save_internal_state()
 
-                if not (has_sl and has_tp):
+                if not has_sl:
                     pos_check  = self.client.futures_position_information(symbol=symbol_clean)
                     still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
                     if still_open and self.posicion_actual:
