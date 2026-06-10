@@ -889,16 +889,18 @@ class MLLiveBotWorker:
                         data={"symbol": symbol_clean}
                     )
                     open_orders = result if isinstance(result, list) else result.get("orders", [])
-                except Exception:
-                    pass
+                    self.log.info(f"[audit] algoOpenOrders raw: {result}")
+                except Exception as _e:
+                    self.log.warning(f"[audit] GET algoOpenOrders falló: {_e}")
 
                 has_sl = False
                 for o in open_orders:
-                    o_type = o.get("orderType") or o.get("type", "")
-                    # Las algo orders con closePosition=true no tienen reduceOnly=true,
-                    # se identifican solo por el tipo
-                    if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                    o_type  = o.get("orderType") or o.get("type", "")
+                    status  = o.get("algoStatus", "NEW")
+                    # Solo considerar órdenes activas (NEW), no las ya disparadas o canceladas
+                    if status == "NEW" and o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
                         has_sl = True
+                self.log.info(f"[audit] has_sl={has_sl} | orders={len(open_orders)}")
 
                 if not self.posicion_actual:
                     self.log.warning("⚠️ Sincronizando posición externa...")
