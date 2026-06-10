@@ -969,6 +969,33 @@ class MLLiveBotWorker:
     # PROTECCIONES SL / TP EN EL EXCHANGE
     # ──────────────────────────────────────────────────────────────
 
+    def _cancel_all_orders(self, symbol_clean):
+        """
+        Cancela tanto órdenes normales como algo orders.
+        Binance requiere endpoints separados para cada tipo.
+        """
+        try:
+            self.client.futures_cancel_all_open_orders(symbol=symbol_clean)
+        except Exception:
+            pass
+        try:
+            # Cancelar algo orders (STOP_MARKET colocados vía /order/algo)
+            open_algos = self.client._request_futures_api(
+                'get', 'order/algo/openOrders', True,
+                data={"symbol": symbol_clean}
+            )
+            orders = open_algos if isinstance(open_algos, list) else open_algos.get("orders", [])
+            for o in orders:
+                try:
+                    self.client._request_futures_api(
+                        'delete', 'order/algo', True,
+                        data={"symbol": symbol_clean, "algoId": o["algoId"]}
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def set_protections(self, side, qty, sl_precio_input, tp_precio_input=None):
         """
         Coloca SOLO el SL en el exchange.
@@ -992,13 +1019,20 @@ class MLLiveBotWorker:
             sl_p = self.exchange.price_to_precision(self.symbol, sl_price)
 
             try:
-                self.client.futures_cancel_all_open_orders(symbol=symbol_clean)
+                self._cancel_all_orders(symbol_clean)
             except Exception:
                 pass
 
-            self.client.futures_create_order(
-                symbol=symbol_clean, side=opp_side, type="STOP_MARKET",
-                stopPrice=str(sl_p), closePosition="true", workingType="CONTRACT_PRICE",
+            self.client._request_futures_api(
+                'post', 'order/algo', True,
+                data={
+                    "symbol"       : symbol_clean,
+                    "side"         : opp_side,
+                    "type"         : "STOP_MARKET",
+                    "stopPrice"    : str(sl_p),
+                    "closePosition": "true",
+                    "workingType"  : "CONTRACT_PRICE",
+                }
             )
             self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
@@ -1202,9 +1236,7 @@ class MLLiveBotWorker:
                             params={"reduceOnly": True}
                         )
                         try:
-                            self.client.futures_cancel_all_open_orders(
-                                symbol=self.get_clean_symbol()
-                            )
+                            self._cancel_all_orders(self.get_clean_symbol())
                         except Exception:
                             pass
                     except Exception as e:
@@ -1218,7 +1250,7 @@ class MLLiveBotWorker:
             if not active_pos:
                 # Posición cerrada (SL, TP o cierre manual)
                 try:
-                    self.client.futures_cancel_all_open_orders(symbol=symbol_clean)
+                    self._cancel_all_orders(symbol_clean)
                 except Exception:
                     pass
 
