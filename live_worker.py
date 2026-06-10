@@ -992,13 +992,13 @@ class MLLiveBotWorker:
             sl_p = self.exchange.price_to_precision(self.symbol, sl_price)
 
             try:
-                self.client.futures_cancel_all_algo_open_orders(symbol=symbol_clean)
+                self.client.futures_cancel_all_open_orders(symbol=symbol_clean)
             except Exception:
                 pass
 
-            self.client.futures_create_algo_order(
+            self.client.futures_create_order(
                 symbol=symbol_clean, side=opp_side, type="STOP_MARKET",
-                triggerPrice=str(sl_p), closePosition=True, workingType="CONTRACT_PRICE",
+                stopPrice=str(sl_p), closePosition="true", workingType="CONTRACT_PRICE",
             )
             self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
@@ -1202,7 +1202,7 @@ class MLLiveBotWorker:
                             params={"reduceOnly": True}
                         )
                         try:
-                            self.client.futures_cancel_all_algo_open_orders(
+                            self.client.futures_cancel_all_open_orders(
                                 symbol=self.get_clean_symbol()
                             )
                         except Exception:
@@ -1218,7 +1218,7 @@ class MLLiveBotWorker:
             if not active_pos:
                 # Posición cerrada (SL, TP o cierre manual)
                 try:
-                    self.client.futures_cancel_all_algo_open_orders(symbol=symbol_clean)
+                    self.client.futures_cancel_all_open_orders(symbol=symbol_clean)
                 except Exception:
                     pass
 
