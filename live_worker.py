@@ -979,20 +979,11 @@ class MLLiveBotWorker:
         except Exception:
             pass
         try:
-            # Cancelar algo orders (STOP_MARKET colocados vía /order/algo)
-            open_algos = self.client._request_futures_api(
-                'get', 'order/algo/openOrders', True,
+            # DELETE /fapi/v1/algoOpenOrders — cancela todas las algo orders del símbolo
+            self.client._request_futures_api(
+                'delete', 'algoOpenOrders', True,
                 data={"symbol": symbol_clean}
             )
-            orders = open_algos if isinstance(open_algos, list) else open_algos.get("orders", [])
-            for o in orders:
-                try:
-                    self.client._request_futures_api(
-                        'delete', 'order/algo', True,
-                        data={"symbol": symbol_clean, "algoId": o["algoId"]}
-                    )
-                except Exception:
-                    pass
         except Exception:
             pass
 
@@ -1024,12 +1015,13 @@ class MLLiveBotWorker:
                 pass
 
             self.client._request_futures_api(
-                'post', 'order/algo', True,
+                'post', 'algoOrder', True,
                 data={
+                    "algoType"     : "CONDITIONAL",
                     "symbol"       : symbol_clean,
                     "side"         : opp_side,
                     "type"         : "STOP_MARKET",
-                    "stopPrice"    : str(sl_p),
+                    "triggerPrice" : str(sl_p),
                     "closePosition": "true",
                     "workingType"  : "CONTRACT_PRICE",
                 }
