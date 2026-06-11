@@ -657,9 +657,24 @@ class MLLiveBotWorker:
     # PERSISTENCIA
     # ──────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _serialize_posicion(pos):
+        """Convierte posicion_actual a tipos JSON-serializables."""
+        if pos is None:
+            return None
+        out = {}
+        for k, v in pos.items():
+            if hasattr(v, "isoformat"):          # datetime / pd.Timestamp
+                out[k] = v.isoformat()
+            elif isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                out[k] = None
+            else:
+                out[k] = v
+        return out
+
     def save_internal_state(self):
         state = {
-            "posicion_actual"   : self.posicion_actual,
+            "posicion_actual"   : self._serialize_posicion(self.posicion_actual),
             "daily_pnl"         : self.daily_pnl,
             "ultimo_dia_reset"  : str(self.ultimo_dia_reset),
             "capital_inicio_dia": self.capital_inicio_dia,
@@ -877,10 +892,76 @@ class MLLiveBotWorker:
     # AUDITORÍA Y CIRCUIT BREAKER
     # ──────────────────────────────────────────────────────────────
 
+    def _get_open_orders_robust(self, symbol_clean: str) -> list:
+        """
+        Obtiene órdenes abiertas usando tres fuentes en cascada:
+          1. futures_get_open_orders  — endpoint estándar, siempre disponible
+          2. openAlgoOrders           — GET /fapi/v1/openAlgoOrders (endpoint correcto)
+          3. futures_get_all_orders   — historial reciente filtrado por estado NEW
+        Retorna lista unificada (deduplicada por orderId).
+        openAlgoOrders es la fuente autoritativa para algo orders (STOP_MARKET, etc)
+        creadas desde el 2025-12-09 en adelante.
+        """
+        SL_TYPES = {"STOP_MARKET", "STOP", "STOP_LOSS_MARKET"}
+        seen     = {}   # orderId → orden
+
+        # ── Fuente 1: órdenes normales (siempre funciona) ──────────────────
+        try:
+            for o in (self.client.futures_get_open_orders(symbol=symbol_clean) or []):
+                oid = o.get("orderId") or o.get("clientOrderId", id(o))
+                seen[oid] = o
+            self.log.info(f"[audit] futures_get_open_orders → {len(seen)} órdenes")
+        except Exception as _e:
+            self.log.warning(f"[audit] futures_get_open_orders falló: {_e}")
+
+        # ── Fuente 2: GET /fapi/v1/openAlgoOrders (endpoint correcto según docs) ──
+        # NOTA: el endpoint es openAlgoOrders (open primero), NO algoOpenOrders.
+        # algoOpenOrders devuelve 404 — nombre incorrecto que estaba en el código.
+        try:
+            result      = self.client._request_futures_api(
+                'get', 'openAlgoOrders', True, data={"symbol": symbol_clean}
+            )
+            # La respuesta es directamente una lista según la doc oficial
+            algo_orders = result if isinstance(result, list) else result.get("orders", [])
+            added = 0
+            for o in algo_orders:
+                oid = o.get("algoId") or o.get("orderId") or o.get("clientOrderId", id(o))
+                if oid not in seen:
+                    seen[oid] = o
+                    added += 1
+            self.log.info(f"[audit] openAlgoOrders → {len(algo_orders)} algo ({added} nuevas)")
+        except Exception as _e:
+            self.log.warning(f"[audit] openAlgoOrders falló: {_e}")
+
+        # ── Fuente 3: historial reciente si aún no tenemos SL ──────────────
+        has_sl_so_far = any(
+            (o.get("orderType") or o.get("type", "")) in SL_TYPES
+            and (o.get("algoStatus") or o.get("status", "NEW")) in ("NEW", "WORKING")
+            for o in seen.values()
+        )
+        if not has_sl_so_far:
+            try:
+                # Últimas 10 órdenes del símbolo; filtramos por estado NEW
+                all_orders = self.client.futures_get_all_orders(
+                    symbol=symbol_clean, limit=10
+                ) or []
+                added = 0
+                for o in all_orders:
+                    st  = o.get("status", "")
+                    oid = o.get("orderId") or o.get("clientOrderId", id(o))
+                    if st == "NEW" and oid not in seen:
+                        seen[oid] = o
+                        added += 1
+                if added:
+                    self.log.info(f"[audit] get_all_orders fallback (+{added} NEW)")
+            except Exception as _e3:
+                self.log.warning(f"[audit] get_all_orders falló: {_e3}")
+
+        return list(seen.values())
+
     def audit_persistence(self):
         # Throttle: ejecutar máximo una vez cada 60 segundos para evitar
-        # el ciclo cancelar→recrear SL que ocurre cuando algoOpenOrders
-        # devuelve 404 o lista vacía (has_sl=False en cada poll de 5s).
+        # el ciclo cancelar→recrear SL (has_sl=False en cada poll de 5s).
         now = time.time()
         if now - self.last_audit_time < 60:
             return
@@ -892,33 +973,10 @@ class MLLiveBotWorker:
             active_pos   = next((p for p in pos_info if float(p["positionAmt"]) != 0), None)
 
             if active_pos:
-                # ── Paso 1: intentar leer algo orders (POST /fapi/v1/algoOrder) ──
-                open_orders = []
-                algo_ok     = False
-                try:
-                    result = self.client._request_futures_api(
-                        'get', 'algoOpenOrders', True,
-                        data={"symbol": symbol_clean}
-                    )
-                    algo_orders = result if isinstance(result, list) else result.get("orders", [])
-                    if algo_orders:          # solo confiar si devolvió algo
-                        open_orders = algo_orders
-                        algo_ok     = True
-                    self.log.info(f"[audit] algoOpenOrders → {len(algo_orders)} órdenes")
-                except Exception as _e:
-                    self.log.warning(f"[audit] GET algoOpenOrders falló: {_e}")
+                SL_TYPES    = {"STOP_MARKET", "STOP", "STOP_LOSS_MARKET"}
+                open_orders = self._get_open_orders_robust(symbol_clean)
 
-                # ── Paso 2: si algo orders dio vacío/404, consultar órdenes normales ──
-                if not algo_ok:
-                    try:
-                        reg_orders = self.client.futures_get_open_orders(symbol=symbol_clean)
-                        open_orders = reg_orders if reg_orders else []
-                        self.log.info(f"[audit] fallback futures_get_open_orders → {len(open_orders)} órdenes")
-                    except Exception as _e2:
-                        self.log.warning(f"[audit] fallback open_orders falló: {_e2}")
-
-                # ── Paso 3: determinar si hay SL activo ──
-                SL_TYPES = {"STOP_MARKET", "STOP", "STOP_LOSS_MARKET"}
+                # ── Determinar si hay SL activo ────────────────────────────
                 has_sl = False
                 for o in open_orders:
                     o_type = o.get("orderType") or o.get("type", "")
@@ -927,12 +985,9 @@ class MLLiveBotWorker:
                         has_sl = True
                         break
 
-                self.log.info(
-                    f"[audit] has_sl={has_sl} | orders={len(open_orders)} "
-                    f"| algo_endpoint={'ok' if algo_ok else 'fallback'}"
-                )
+                self.log.info(f"[audit] has_sl={has_sl} | orders_totales={len(open_orders)}")
 
-                # ── Paso 4: reconstruir posicion_actual si no la tenemos ──
+                # ── Reconstruir posicion_actual si no la tenemos ───────────
                 if not self.posicion_actual:
                     self.log.warning("⚠️ Sincronizando posición externa...")
                     pos_amt = float(active_pos["positionAmt"])
@@ -948,8 +1003,9 @@ class MLLiveBotWorker:
                             sl_p = trig
                             break
 
+                    # ts_timeout como string ISO para que save_internal_state no falle
                     from datetime import timezone as _tz
-                    ts_to = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
+                    ts_to = (datetime.now(_tz.utc) + pd.Timedelta(minutes=150)).isoformat()
                     self.posicion_actual = {
                         "qty"          : abs(pos_amt),
                         "side"         : side,
@@ -961,9 +1017,8 @@ class MLLiveBotWorker:
                     }
                     self.save_internal_state()
 
-                # ── Paso 5: solo re-colocar SL si realmente falta ──
-                # Doble-verificación: volvemos a preguntar la posición para asegurarnos
-                # de que aún existe antes de tocar órdenes.
+                # ── Re-colocar SL solo si realmente falta ─────────────────
+                # Doble-verificación de posición antes de tocar órdenes.
                 if not has_sl and self.posicion_actual:
                     pos_check  = self.client.futures_position_information(symbol=symbol_clean)
                     still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
