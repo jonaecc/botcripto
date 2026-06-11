@@ -993,7 +993,9 @@ class MLLiveBotWorker:
                     pos_amt = float(active_pos["positionAmt"])
                     side    = "buy" if pos_amt > 0 else "sell"
                     entry_p = float(active_pos["entryPrice"])
-                    sl_p    = entry_p
+
+                    # ── Prioridad 1: leer triggerPrice desde las órdenes activas ──
+                    sl_p = None
                     for o in open_orders:
                         o_type = o.get("orderType") or o.get("type", "")
                         trig   = _sf(
@@ -1002,6 +1004,51 @@ class MLLiveBotWorker:
                         if trig and o_type in SL_TYPES:
                             sl_p = trig
                             break
+
+                    # ── Prioridad 2: reconstruir desde sl_pct guardado en estado ──
+                    # sl_pct es el % calculado por _get_tp_sl_summary con el summary
+                    # del escenario (mismo que usa el backtest). Es el valor correcto.
+                    if sl_p is None:
+                        sl_pct_guardado = None
+                        if self.posicion_actual:
+                            sl_pct_guardado = self.posicion_actual.get("sl_pct")
+                        if sl_pct_guardado and sl_pct_guardado > 0:
+                            sl_p = (entry_p * (1 - sl_pct_guardado / 100) if side == "buy"
+                                    else entry_p * (1 + sl_pct_guardado / 100))
+                            self.log.warning(
+                                f"⚠️ SL no visible en órdenes — reconstruido desde sl_pct={sl_pct_guardado:.4f}% "
+                                f"(entry={entry_p:.4f} → sl={sl_p:.4f})"
+                            )
+
+                    # ── Prioridad 3: recalcular desde summary con factor_sl actual ──
+                    if sl_p is None and self.posicion_actual:
+                        scenario_saved = self.posicion_actual.get("scenario")
+                        if scenario_saved and self.summary:
+                            direccion_saved = "LONG" if side == "buy" else "SHORT"
+                            tp_sl = _get_tp_sl_summary(
+                                scenario_saved, self.summary, direccion_saved,
+                                self.factor_tp, self.factor_sl
+                            )
+                            if tp_sl:
+                                sl_pct_recap = tp_sl[1]
+                                sl_p = (entry_p * (1 - sl_pct_recap / 100) if side == "buy"
+                                        else entry_p * (1 + sl_pct_recap / 100))
+                                self.log.warning(
+                                    f"⚠️ SL recalculado desde summary escenario={scenario_saved} "
+                                    f"sl_pct={sl_pct_recap:.4f}% → sl={sl_p:.4f}"
+                                )
+
+                    # ── Prioridad 4: fallback conservador ──────────────────────────
+                    # Último recurso: 1%. Se loguea como ERROR para que sea visible.
+                    if sl_p is None:
+                        fallback_pct = 0.01
+                        sl_p = (entry_p * (1 - fallback_pct) if side == "buy"
+                                else entry_p * (1 + fallback_pct))
+                        self.log.error(
+                            f"🚨 No se pudo reconstruir SL desde ninguna fuente — "
+                            f"usando fallback emergencia 1% (entry={entry_p:.4f} sl={sl_p:.4f}). "
+                            f"Revisar summary y estado guardado."
+                        )
 
                     # ts_timeout como string ISO para que save_internal_state no falle
                     from datetime import timezone as _tz
@@ -1020,16 +1067,28 @@ class MLLiveBotWorker:
                 # ── Re-colocar SL solo si realmente falta ─────────────────
                 # Doble-verificación de posición antes de tocar órdenes.
                 if not has_sl and self.posicion_actual:
-                    pos_check  = self.client.futures_position_information(symbol=symbol_clean)
-                    still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
-                    if still_open:
-                        self.log.warning("❗ Re-sincronizando protecciones (SL ausente confirmado)...")
-                        self.set_protections(
-                            self.posicion_actual["side"],
-                            self.posicion_actual["qty"],
-                            self.posicion_actual["sl_precio"],
-                            skip_cancel=True,   # no cancelar lo que no existe
+                    sl_para_resync = self.posicion_actual["sl_precio"]
+                    entry_para_resync = float(self.posicion_actual["entry_price"])
+                    lado_resync = self.posicion_actual["side"]
+
+                    # Guardia: no colocar SL en entry_price (sería inútil/peligroso)
+                    sl_en_entry = abs(sl_para_resync - entry_para_resync) / entry_para_resync < 0.0005
+                    if sl_en_entry:
+                        self.log.error(
+                            f"🚨 sl_precio ({sl_para_resync:.4f}) está en entry ({entry_para_resync:.4f}) "
+                            f"— reconstrucción fallida, NO se coloca SL para evitar cierre inmediato"
                         )
+                    else:
+                        pos_check  = self.client.futures_position_information(symbol=symbol_clean)
+                        still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
+                        if still_open:
+                            self.log.warning("❗ Re-sincronizando protecciones (SL ausente confirmado)...")
+                            self.set_protections(
+                                lado_resync,
+                                self.posicion_actual["qty"],
+                                sl_para_resync,
+                                skip_cancel=True,   # no cancelar lo que no existe
+                            )
             else:
                 if self.posicion_actual:
                     self.log.success("📉 Posición cerrada externamente. Limpiando.")
