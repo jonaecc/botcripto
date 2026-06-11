@@ -472,6 +472,12 @@ class MLLiveBotWorker:
         # Throttle de auditoría: se ejecuta máx. 1 vez por minuto
         self.last_audit_time = 0
 
+        # Throttle de sync de balance: cada 60 segundos, independiente de posición
+        self.last_balance_sync = 0
+
+        # True si la cuenta está en Hedge Mode (detectado en resync_session)
+        self._hedge_mode = False
+
     # ──────────────────────────────────────────────────────────────
     # UTILIDADES
     # ──────────────────────────────────────────────────────────────
@@ -773,12 +779,40 @@ class MLLiveBotWorker:
 
             symbol_clean = self.get_clean_symbol()
 
+            # Detectar / forzar One-way Mode y guardar el resultado real
+            # para que set_protections pueda añadir positionSide si es Hedge Mode.
+            self._hedge_mode = False
             if not self.posicion_actual:
                 try:
                     self.client.futures_change_position_mode(dualSidePosition=False)
+                    self._hedge_mode = False
+                    self.log.info("⚙️ Position mode: One-way")
                 except Exception as e:
-                    if "-4067" not in str(e) and "No need to change" not in str(e):
-                        self.log.warning(f"Position Mode: {e}")
+                    err = str(e)
+                    if "-4067" in err or "No need to change" in err:
+                        # Ya estaba en One-way — OK
+                        self._hedge_mode = False
+                    else:
+                        # No se pudo cambiar (posiciones abiertas, etc.)
+                        # Consultar el modo actual para saberlo de verdad
+                        self.log.warning(f"Position Mode no cambiado: {e}")
+                        try:
+                            pm = self.client._request_futures_api('get', 'positionSide/dual', True)
+                            self._hedge_mode = bool(pm.get("dualSidePosition", False))
+                            self.log.warning(
+                                f"⚠️ Hedge Mode = {self._hedge_mode} "
+                                f"(no se pudo forzar One-way con posición abierta)"
+                            )
+                        except Exception:
+                            pass
+            else:
+                # Con posición abierta no intentamos cambiar el modo,
+                # pero necesitamos saber en cuál estamos
+                try:
+                    pm = self.client._request_futures_api('get', 'positionSide/dual', True)
+                    self._hedge_mode = bool(pm.get("dualSidePosition", False))
+                except Exception:
+                    pass
 
             try:
                 self.client.futures_change_margin_type(symbol=symbol_clean, marginType="ISOLATED")
@@ -891,6 +925,45 @@ class MLLiveBotWorker:
     # ──────────────────────────────────────────────────────────────
     # AUDITORÍA Y CIRCUIT BREAKER
     # ──────────────────────────────────────────────────────────────
+
+    def sync_balance(self, force: bool = False):
+        """
+        Sincroniza cache_balance desde la API de Binance.
+        Se llama cada 60s desde el loop principal — independiente de si
+        hay posición abierta o no, y de si el bot fue quien cerró o no.
+        También actualiza max_balance_historico y daily_pnl del día actual.
+        """
+        now = time.time()
+        if not force and now - self.last_balance_sync < 60:
+            return
+        try:
+            balance_data   = self.client.futures_account_balance()
+            balance_actual = next(
+                (float(b["balance"]) for b in balance_data if b["asset"] == "USDT"), None
+            )
+            if balance_actual is None:
+                return
+
+            prev = self.cache_balance
+            self.cache_balance = balance_actual
+            self.last_balance_sync = now
+
+            if balance_actual > self.max_balance_historico:
+                self.max_balance_historico = balance_actual
+
+            # Recalcular daily_pnl real desde el capital de inicio del día
+            # Esto corrige la deriva cuando se cierran posiciones manualmente.
+            if self.capital_inicio_dia and self.capital_inicio_dia > 0:
+                self.daily_pnl = balance_actual - self.capital_inicio_dia
+
+            if abs(balance_actual - prev) > 0.01:
+                self.log.info(
+                    f"💰 Balance sincronizado: ${balance_actual:.2f} "
+                    f"(Δ{balance_actual - prev:+.2f} | pnl_dia={self.daily_pnl:+.2f})"
+                )
+
+        except Exception as e:
+            self.log.warning(f"sync_balance error: {e}")
 
     def _get_open_orders_robust(self, symbol_clean: str) -> list:
         """
@@ -1174,17 +1247,26 @@ class MLLiveBotWorker:
                 except Exception:
                     pass
 
+            # positionSide: requerido si la cuenta está en Hedge Mode.
+            # En One-way Mode (default) se omite o se manda "BOTH".
+            # Lo leemos de self._position_mode, que se detecta en resync_session.
+            algo_params = {
+                "algoType"     : "CONDITIONAL",
+                "symbol"       : symbol_clean,
+                "side"         : opp_side,
+                "type"         : "STOP_MARKET",
+                "triggerPrice" : str(sl_p),
+                "closePosition": True,          # bool, no string
+                "workingType"  : "CONTRACT_PRICE",
+            }
+            if getattr(self, "_hedge_mode", False):
+                # En Hedge Mode el SL de un LONG lo cierra con SELL SHORT,
+                # el de un SHORT con BUY LONG → positionSide opuesto al lado abierto
+                algo_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
+
             self.client._request_futures_api(
                 'post', 'algoOrder', True,
-                data={
-                    "algoType"     : "CONDITIONAL",
-                    "symbol"       : symbol_clean,
-                    "side"         : opp_side,
-                    "type"         : "STOP_MARKET",
-                    "triggerPrice" : str(sl_p),
-                    "closePosition": "true",
-                    "workingType"  : "CONTRACT_PRICE",
-                }
+                data=algo_params,
             )
             self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
@@ -1222,18 +1304,12 @@ class MLLiveBotWorker:
         Esto elimina el deslizamiento de las órdenes market.
         """
         try:
-            # Sincronizar balance
-            try:
-                balance_data       = self.client.futures_account_balance()
-                total_usdt         = next((float(b["balance"]) for b in balance_data if b["asset"] == "USDT"), 0.0)
-                self.cache_balance = total_usdt
-            except Exception as e:
-                self.log.warning(f"Balance sync: {e}")
+            # Sincronizar balance (reutilizar sync_balance para no duplicar lógica)
+            self.sync_balance(force=True)
 
-            # Precio limit: bid para LONG (compramos del vendedor), ask para SHORT
-            ob         = self.exchange.fetch_order_book(self.symbol, limit=5)
+            # Precio limit: ligeramente sobre ask para LONG, bajo bid para SHORT
+            ob = self.exchange.fetch_order_book(self.symbol, limit=5)
             if side == "buy":
-                # Limit ligeramente sobre el mejor ask para asegurar llenado rápido
                 limit_price = float(ob["asks"][0][0]) * (1 + LIMIT_OFFSET_PCT / 100)
             else:
                 limit_price = float(ob["bids"][0][0]) * (1 - LIMIT_OFFSET_PCT / 100)
@@ -1251,35 +1327,45 @@ class MLLiveBotWorker:
                 f"nominal=${qty * limit_price:.2f}"
             )
 
-            order = self.exchange.create_order(
+            order    = self.exchange.create_order(
                 self.symbol, "limit", side, qty, float(limit_price_str),
                 params={"timeInForce": "GTC"}
             )
             order_id = order["id"]
 
-            # Esperar llenado durante LIMIT_TIMEOUT_SEG
-            filled_qty   = 0.0
-            fill_price   = limit_price
-            deadline     = time.time() + LIMIT_TIMEOUT_SEG
-            check_every  = 3  # segundos entre consultas
+            # ── Esperar llenado ─────────────────────────────────────────────
+            # Bug fix: sleep DESPUÉS del fetch (no antes), para no saltear el
+            # llenado que ocurre justo al final del deadline.
+            filled_qty  = 0.0
+            fill_price  = limit_price   # se sobreescribe con el precio real al llenar
+            fetch_error = False
+            deadline    = time.time() + LIMIT_TIMEOUT_SEG
+            check_every = 2             # segundos entre consultas (era 3, ahora más rápido)
 
-            while time.time() < deadline:
-                time.sleep(check_every)
+            while True:
                 try:
                     o = self.exchange.fetch_order(order_id, self.symbol)
-                except Exception:
+                    status     = o.get("status", "")
+                    filled_qty = float(o.get("filled", 0) or 0)
+
+                    if status == "closed" or filled_qty >= float(qty) * 0.95:
+                        # Bug fix: usar average price, nunca quedarse con limit_price
+                        avg = o.get("average") or o.get("price")
+                        fill_price = float(avg) if avg else limit_price
+                        break
+
+                    if status in ("canceled", "expired", "rejected"):
+                        self.log.warning(f"⚠️ Orden limit {status}. Señal descartada.")
+                        return False
+
+                except Exception as _fe:
+                    # No romper el loop en el primer error de red — intentar de nuevo
+                    self.log.warning(f"fetch_order error (reintentando): {_fe}")
+                    fetch_error = True
+
+                if time.time() >= deadline:
                     break
-
-                status     = o.get("status", "")
-                filled_qty = float(o.get("filled", 0) or 0)
-
-                if status == "closed" or filled_qty >= float(qty) * 0.95:
-                    fill_price = float(o.get("average") or o.get("price") or limit_price)
-                    break
-
-                if status in ("canceled", "expired", "rejected"):
-                    self.log.warning(f"⚠️ Orden limit {status}.")
-                    return False
+                time.sleep(check_every)
 
             # Si no se llenó completamente, cancelar
             if filled_qty < float(qty) * 0.95:
@@ -1406,6 +1492,11 @@ class MLLiveBotWorker:
                 except Exception:
                     pass
 
+                # Forzar sync inmediato del balance real — captura cierres
+                # manuales, SL ejecutados por el exchange, y cualquier PnL
+                # realizado fuera del bot.
+                self.sync_balance(force=True)
+
                 precio_salida = float(r15["current"]["close"])
                 pnl_bruto     = (
                     (precio_salida - entry) * pos["qty"] if side == "buy"
@@ -1458,6 +1549,7 @@ class MLLiveBotWorker:
         while self.is_running:
             try:
                 self.audit_persistence()
+                self.sync_balance()      # sincroniza balance real cada 60s
 
                 # ── Circuit breaker / cooldown ─────────────────────
                 if self.is_paused and self.lock_time:
