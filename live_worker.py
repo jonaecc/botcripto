@@ -469,6 +469,9 @@ class MLLiveBotWorker:
         # Caché de DataFrames (15m = gatillo, 1H/4H/1D = contextos)
         self._df_cache = {"15m": None, "1h": None, "4h": None, "1d": None}
 
+        # Throttle de auditoría: se ejecuta máx. 1 vez por minuto
+        self.last_audit_time = 0
+
     # ──────────────────────────────────────────────────────────────
     # UTILIDADES
     # ──────────────────────────────────────────────────────────────
@@ -875,71 +878,102 @@ class MLLiveBotWorker:
     # ──────────────────────────────────────────────────────────────
 
     def audit_persistence(self):
+        # Throttle: ejecutar máximo una vez cada 60 segundos para evitar
+        # el ciclo cancelar→recrear SL que ocurre cuando algoOpenOrders
+        # devuelve 404 o lista vacía (has_sl=False en cada poll de 5s).
+        now = time.time()
+        if now - self.last_audit_time < 60:
+            return
+        self.last_audit_time = now
+
         try:
             symbol_clean = self.get_clean_symbol()
             pos_info     = self.client.futures_position_information(symbol=symbol_clean)
             active_pos   = next((p for p in pos_info if float(p["positionAmt"]) != 0), None)
 
             if active_pos:
+                # ── Paso 1: intentar leer algo orders (POST /fapi/v1/algoOrder) ──
                 open_orders = []
+                algo_ok     = False
                 try:
-                    # GET /fapi/v1/algoOpenOrders — único endpoint válido para algo orders
                     result = self.client._request_futures_api(
                         'get', 'algoOpenOrders', True,
                         data={"symbol": symbol_clean}
                     )
-                    open_orders = result if isinstance(result, list) else result.get("orders", [])
-                    self.log.info(f"[audit] algoOpenOrders raw: {result}")
+                    algo_orders = result if isinstance(result, list) else result.get("orders", [])
+                    if algo_orders:          # solo confiar si devolvió algo
+                        open_orders = algo_orders
+                        algo_ok     = True
+                    self.log.info(f"[audit] algoOpenOrders → {len(algo_orders)} órdenes")
                 except Exception as _e:
                     self.log.warning(f"[audit] GET algoOpenOrders falló: {_e}")
 
+                # ── Paso 2: si algo orders dio vacío/404, consultar órdenes normales ──
+                if not algo_ok:
+                    try:
+                        reg_orders = self.client.futures_get_open_orders(symbol=symbol_clean)
+                        open_orders = reg_orders if reg_orders else []
+                        self.log.info(f"[audit] fallback futures_get_open_orders → {len(open_orders)} órdenes")
+                    except Exception as _e2:
+                        self.log.warning(f"[audit] fallback open_orders falló: {_e2}")
+
+                # ── Paso 3: determinar si hay SL activo ──
+                SL_TYPES = {"STOP_MARKET", "STOP", "STOP_LOSS_MARKET"}
                 has_sl = False
                 for o in open_orders:
-                    o_type  = o.get("orderType") or o.get("type", "")
-                    status  = o.get("algoStatus", "NEW")
-                    # Solo considerar órdenes activas (NEW), no las ya disparadas o canceladas
-                    if status == "NEW" and o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                    o_type = o.get("orderType") or o.get("type", "")
+                    status = o.get("algoStatus") or o.get("status", "NEW")
+                    if o_type in SL_TYPES and status in ("NEW", "WORKING"):
                         has_sl = True
-                self.log.info(f"[audit] has_sl={has_sl} | orders={len(open_orders)}")
+                        break
 
+                self.log.info(
+                    f"[audit] has_sl={has_sl} | orders={len(open_orders)} "
+                    f"| algo_endpoint={'ok' if algo_ok else 'fallback'}"
+                )
+
+                # ── Paso 4: reconstruir posicion_actual si no la tenemos ──
                 if not self.posicion_actual:
                     self.log.warning("⚠️ Sincronizando posición externa...")
                     pos_amt = float(active_pos["positionAmt"])
                     side    = "buy" if pos_amt > 0 else "sell"
                     entry_p = float(active_pos["entryPrice"])
-                    sl_p = tp_p = entry_p
+                    sl_p    = entry_p
                     for o in open_orders:
                         o_type = o.get("orderType") or o.get("type", "")
-                        trig   = _sf(o.get("triggerPrice") or o.get("stopPrice") or o.get("price"))
-                        if trig is None:
-                            continue
-                        if o_type in ("STOP_MARKET", "STOP", "STOP_LOSS_MARKET"):
+                        trig   = _sf(
+                            o.get("triggerPrice") or o.get("stopPrice") or o.get("price")
+                        )
+                        if trig and o_type in SL_TYPES:
                             sl_p = trig
-                        elif o_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
-                            tp_p = trig
+                            break
 
                     from datetime import timezone as _tz
-                    # Timeout aproximado: entrada + 150 min
                     ts_to = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
                     self.posicion_actual = {
-                        "qty"         : abs(pos_amt),
-                        "side"        : side,
-                        "entry_price" : entry_p,
-                        "sl_precio"   : sl_p,
+                        "qty"          : abs(pos_amt),
+                        "side"         : side,
+                        "entry_price"  : entry_p,
+                        "sl_precio"    : sl_p,
                         "max_alcanzado": entry_p,
                         "entry_balance": self.cache_balance,
-                        "ts_timeout"  : ts_to,
+                        "ts_timeout"   : ts_to,
                     }
                     self.save_internal_state()
 
-                if not has_sl:
+                # ── Paso 5: solo re-colocar SL si realmente falta ──
+                # Doble-verificación: volvemos a preguntar la posición para asegurarnos
+                # de que aún existe antes de tocar órdenes.
+                if not has_sl and self.posicion_actual:
                     pos_check  = self.client.futures_position_information(symbol=symbol_clean)
                     still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
-                    if still_open and self.posicion_actual:
-                        self.log.warning("❗ Re-sincronizando protecciones...")
+                    if still_open:
+                        self.log.warning("❗ Re-sincronizando protecciones (SL ausente confirmado)...")
                         self.set_protections(
-                            self.posicion_actual["side"], self.posicion_actual["qty"],
+                            self.posicion_actual["side"],
+                            self.posicion_actual["qty"],
                             self.posicion_actual["sl_precio"],
+                            skip_cancel=True,   # no cancelar lo que no existe
                         )
             else:
                 if self.posicion_actual:
@@ -992,11 +1026,17 @@ class MLLiveBotWorker:
         except Exception:
             pass
 
-    def set_protections(self, side, qty, sl_precio_input, tp_precio_input=None):
+    def set_protections(self, side, qty, sl_precio_input, tp_precio_input=None,
+                        skip_cancel: bool = False):
         """
         Coloca SOLO el SL en el exchange.
         Sin TP — el cierre ganador lo hace el timeout de 10 velas (150 min).
         Resultado óptimo confirmado por barrido: PF 2.934, MDD 3.6%.
+
+        skip_cancel=True: no cancela órdenes existentes antes de colocar el SL.
+        Usar cuando audit_persistence ya confirmó que no hay SL (evita destruir
+        una orden que pudiera haberse creado en la ventana entre la lectura y
+        esta llamada).
         """
         try:
             symbol_clean = self.get_clean_symbol()
@@ -1014,10 +1054,11 @@ class MLLiveBotWorker:
 
             sl_p = self.exchange.price_to_precision(self.symbol, sl_price)
 
-            try:
-                self._cancel_all_orders(symbol_clean)
-            except Exception:
-                pass
+            if not skip_cancel:
+                try:
+                    self._cancel_all_orders(symbol_clean)
+                except Exception:
+                    pass
 
             self.client._request_futures_api(
                 'post', 'algoOrder', True,
