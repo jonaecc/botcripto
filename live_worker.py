@@ -266,14 +266,17 @@ def _extraer_features_pretrigger(ind_15m: dict, ind_1h: dict,
         lo  = df_15m["low"].astype(float).iloc[-11:-1]
         if len(pre) >= 2 and float(pre.iloc[0]) > 0:
             ret_pre   = _sf((float(pre.iloc[-1]) - float(pre.iloc[0])) / float(pre.iloc[0]) * 100)
-            rets_1    = pre.pct_change().dropna()
-            vol_pre   = _sf(float(rets_1.std()) * 100) if len(rets_1) > 1 else None
+            rets_1    = [(float(pre.iloc[i]) - float(pre.iloc[i-1])) / float(pre.iloc[i-1]) * 100
+                         for i in range(1, len(pre)) if float(pre.iloc[i-1]) != 0]
+            # ddof=0 (poblacional), igual que behavior_analysis_engine: np.std(rets_1)
+            vol_pre   = _sf(float(np.std(rets_1))) if len(rets_1) > 1 else None
             rango_pre = _sf(float((hi.max() - lo.min()) / float(pre.iloc[0])) * 100)
             try:
                 y = pre.values.astype(float)
                 x = np.arange(len(y), dtype=float)
                 slope = np.polyfit(x, y, 1)[0]
-                pend_pre = _sf(slope / float(pre.iloc[-1]) * 100) if float(pre.iloc[-1]) > 0 else None
+                # Normalizar por closes[0] (igual que behavior_analysis_engine)
+                pend_pre = _sf(slope / float(pre.iloc[0]) * 100) if float(pre.iloc[0]) > 0 else None
             except Exception:
                 pass
 
@@ -319,6 +322,11 @@ def _extraer_features_pretrigger(ind_15m: dict, ind_1h: dict,
 def _check_pretrigger(features: dict, esc_data: dict) -> tuple[bool, str]:
     hallazgos = esc_data.get("hallazgos", []) or []
     if not hallazgos:
+        # Espejo exacto del backtest: si no hay condición pretrigger,
+        # solo opera si la base_rate supera el umbral mínimo (0.54).
+        base_rate = esc_data.get("base_rate", 0.0)
+        if base_rate < 0.54:
+            return False, "sin_hallazgos_y_tasa_baja"
         return True, "sin_condicion"
 
     h0     = hallazgos[0]
