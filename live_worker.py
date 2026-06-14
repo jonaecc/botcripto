@@ -1599,25 +1599,51 @@ class MLLiveBotWorker:
                     except Exception:
                         pass
 
-                # ── Datos de mercado ───────────────────────────────
-                market_data = self.fetch_market_state()
-                r15 = market_data.get("15m")
-                r1h = market_data.get("1h")
-                r4h = market_data.get("4h")
-
-                if r15 is None or r1h is None or r4h is None:
-                    self.log.warning("⏳ Esperando datos completos (15m/1H/4H)...")
+                # ── Datos de mercado (Polling optimizado) ───────────────
+                try:
+                    # Polling ligero para detectar nueva vela y precio actual (peso 1)
+                    bars_2 = self.exchange.fetch_ohlcv(self.symbol, timeframe="15m", limit=2)
+                    if not bars_2 or len(bars_2) < 2:
+                        time.sleep(5)
+                        continue
+                except Exception as e:
+                    self.log.error(f"Error fetching 15m ticker: {e}")
                     time.sleep(5)
                     continue
 
+                last_closed_ts = int(bars_2[-2][0])
+                current_price  = float(bars_2[-1][4])
+                current_high   = float(bars_2[-1][2])
+                current_low    = float(bars_2[-1][3])
+
                 # ── Detección de nueva vela 15m ────────────────────
-                nueva_vela_15m   = False
-                current_15m_ts   = int(r15["current"]["ts"])
+                nueva_vela_15m = False
                 if self.last_5m_timestamp is None:
-                    self.last_5m_timestamp = current_15m_ts - 1
-                elif current_15m_ts > self.last_5m_timestamp:
-                    nueva_vela_15m          = True
-                    self.last_5m_timestamp = current_15m_ts
+                    self.last_5m_timestamp = last_closed_ts - 1
+                elif last_closed_ts > self.last_5m_timestamp:
+                    nueva_vela_15m = True
+                    self.last_5m_timestamp = last_closed_ts
+
+                if not hasattr(self, "cached_market_data") or nueva_vela_15m:
+                    market_data = self.fetch_market_state() # Peso 7
+                    if market_data.get("15m") is None or market_data.get("1h") is None or market_data.get("4h") is None:
+                        self.log.warning("⏳ Esperando datos completos (15m/1H/4H)...")
+                        self.last_5m_timestamp = last_closed_ts - 1  # Forzar reintento
+                        time.sleep(10)
+                        continue
+                    self.cached_market_data = market_data
+                else:
+                    market_data = self.cached_market_data
+
+                r15 = market_data["15m"].copy()
+                r1h = market_data["1h"]
+                r4h = market_data["4h"]
+
+                # Inyectar datos en tiempo real para UI y MFE
+                r15["current"] = r15["current"].copy()
+                r15["current"]["close"] = current_price
+                r15["current"]["high"]  = current_high
+                r15["current"]["low"]   = current_low
 
                 # ── Actualización de estado en UI ──────────────────
                 current_price = float(r15["current"]["close"])
