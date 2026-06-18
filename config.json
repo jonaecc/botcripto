@@ -3,7 +3,7 @@
   "api_key": "",
   "secret_key": "",
   "symbol": "ETHUSDT",
-  "leverage": 15,
+  "leverage": 20,
   "margen_pct": 30,
   "max_pos_size": 1500,
   "factor_tp": 3.5,
