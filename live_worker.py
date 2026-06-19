@@ -321,9 +321,16 @@ def _extraer_features_pretrigger(ind_15m: dict, ind_1h: dict,
 
 def _check_pretrigger(features: dict, esc_data: dict) -> tuple[bool, str]:
     """
-    FIX 1 (v5): evalúa TODOS los hallazgos en orden, igual que el backtest.
-    Versión anterior solo evaluaba hallazgos[0], perdiendo trades válidos
-    cuando h0 fallaba pero h1/h2 cumplían.
+    Evalúa TODOS los hallazgos en orden: si CUALQUIERA cumple → aprobado.
+    Equivale a un OR entre hallazgos, igual que el backtest.
+
+    Correcciones v6:
+      - BUG A: el 'return False' dentro del else cortaba el bucle en i=0,
+        impidiendo evaluar h1/h2/... cuando h0 fallaba. Eliminado: ahora
+        el bucle continúa y solo retorna False si ningún hallazgo cumplió.
+      - BUG B: 'return True' ante val=None aprobaba trades ciegamente cuando
+        un indicador no podía calcularse. Reemplazado por 'continue' para
+        saltar el hallazgo sin comprometer la decisión.
     """
     hallazgos = esc_data.get("hallazgos", []) or []
     if not hallazgos:
@@ -338,15 +345,17 @@ def _check_pretrigger(features: dict, esc_data: dict) -> tuple[bool, str]:
         umbral = h.get("umbral", 0)
         val    = features.get(feat)
 
+        # Feature no disponible: saltar este hallazgo sin aprobar ni rechazar.
+        # Un dato faltante no es motivo de aprobación automática.
         if val is None:
-            return True, f"dato_faltante (feat={feat})"
+            continue
 
         cumple = (val >= umbral) if op == ">=" else (val <= umbral)
         if cumple:
             return True, f"ok_h{i+1} (feat={feat}, lift={h.get('lift', 0):.2f})"
-        else:
-            return False, f"fail_h{i+1} (feat={feat}, val={val:.4f} {op} {umbral:.4f})"
+        # Si no cumple: continuar con el siguiente hallazgo (no retornar False aquí)
 
+    # Ningún hallazgo cumplió (o todos tenían val=None)
     return False, "sin_hallazgo_cumplido"
 
 
@@ -1264,24 +1273,25 @@ class MLLiveBotWorker:
             # positionSide: requerido si la cuenta está en Hedge Mode.
             # En One-way Mode (default) se omite o se manda "BOTH".
             # Lo leemos de self._position_mode, que se detecta en resync_session.
-            algo_params = {
-                "algoType"     : "CONDITIONAL",
+            sl_params = {
                 "symbol"       : symbol_clean,
                 "side"         : opp_side,
                 "type"         : "STOP_MARKET",
-                "triggerPrice" : str(sl_p),
-                "closePosition": True,          # bool, no string
+                "stopPrice"    : str(sl_p),   # nombre correcto en /fapi/v1/order
+                "closePosition": "true",       # string requerido por la API REST
                 "workingType"  : "CONTRACT_PRICE",
             }
             if getattr(self, "_hedge_mode", False):
                 # En Hedge Mode el SL de un LONG lo cierra con SELL SHORT,
                 # el de un SHORT con BUY LONG → positionSide opuesto al lado abierto
-                algo_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
+                sl_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
 
-            self.client._request_futures_api(
-                'post', 'algoOrder', True,
-                data=algo_params,
-            )
+            # FIX v6: reemplaza POST algoOrder (endpoint inexistente -> 404) por
+            # futures_create_order que rutea al endpoint estandar /fapi/v1/order.
+            # El endpoint algoOrder no existe para crear ordenes STOP_MARKET;
+            # su ausencia devolvia 404, set_protections retornaba False y
+            # execute_entry cerraba la posicion recien abierta en modo panico.
+            self.client.futures_create_order(**sl_params)
             self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
 
