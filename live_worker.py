@@ -119,11 +119,7 @@ def cargar_behavior_data(summary_path: str, setups_path: str) -> tuple:
 # ══════════════════════════════════════════════════════════════════
 
 def _calcular_indicadores(df: pd.DataFrame, min_velas: int = 55) -> dict:
-    """
-    Calcula ADX, SQZ, EMA, RSI, DI+/DI- sobre cualquier DataFrame OHLCV.
-    Retorna dict con valores actuales, previos y derivadas para detectar giros.
-    Usado para 15m (gatillo), 1H, 4H y 1D (contextos).
-    """
+
     result = {}
     if df is None or len(df) < min_velas:
         return result
@@ -320,18 +316,7 @@ def _extraer_features_pretrigger(ind_15m: dict, ind_1h: dict,
 # ══════════════════════════════════════════════════════════════════
 
 def _check_pretrigger(features: dict, esc_data: dict) -> tuple[bool, str]:
-    """
-    Evalúa TODOS los hallazgos en orden: si CUALQUIERA cumple → aprobado.
-    Equivale a un OR entre hallazgos, igual que el backtest.
 
-    Correcciones v6:
-      - BUG A: el 'return False' dentro del else cortaba el bucle en i=0,
-        impidiendo evaluar h1/h2/... cuando h0 fallaba. Eliminado: ahora
-        el bucle continúa y solo retorna False si ningún hallazgo cumplió.
-      - BUG B: 'return True' ante val=None aprobaba trades ciegamente cuando
-        un indicador no podía calcularse. Reemplazado por 'continue' para
-        saltar el hallazgo sin comprometer la decisión.
-    """
     hallazgos = esc_data.get("hallazgos", []) or []
     if not hallazgos:
         base_rate = esc_data.get("base_rate", 0.0)
@@ -885,8 +870,14 @@ class MLLiveBotWorker:
                 df["ts"] = (df.index.view("int64") // 10**6).astype("int64")
                 return df
             except Exception as e:
+                err_str = str(e)
+                is_rate_limit = "429" in err_str or "Too Many Requests" in err_str
                 if attempt < 2:
-                    time.sleep(2)
+                    # Backoff más largo si es rate limit (30s), normal si es error de red (5s)
+                    wait = 30 if is_rate_limit else 5
+                    if is_rate_limit:
+                        self.log.warning(f"⏳ Rate limit en fetch {tf} — esperando {wait}s (intento {attempt+1}/3)")
+                    time.sleep(wait)
                 else:
                     self.log.error(f"Error fetching {tf} tras 3 intentos: {e}")
         return None
@@ -1635,9 +1626,21 @@ class MLLiveBotWorker:
                     if not bars_2 or len(bars_2) < 2:
                         time.sleep(5)
                         continue
+                    # Reset backoff al primer request exitoso
+                    self._poll_backoff = 5
                 except Exception as e:
-                    self.log.error(f"Error fetching 15m ticker: {e}")
-                    time.sleep(5)
+                    err_str = str(e)
+                    if "429" in err_str or "Too Many Requests" in err_str:
+                        # Backoff exponencial: 30s → 60s → 120s → 120s (cap)
+                        backoff = getattr(self, "_poll_backoff", 5)
+                        backoff = min(backoff * 2, 120)
+                        self._poll_backoff = backoff
+                        self.log.error(f"Error fetching 15m ticker: {e}")
+                        self.log.warning(f"⏳ Rate limit 429 — esperando {backoff}s antes de reintentar.")
+                        time.sleep(backoff)
+                    else:
+                        self.log.error(f"Error fetching 15m ticker: {e}")
+                        time.sleep(5)
                     continue
 
                 last_closed_ts = int(bars_2[-2][0])
@@ -1657,7 +1660,9 @@ class MLLiveBotWorker:
                     market_data = self.fetch_market_state() # Peso 7
                     if market_data.get("15m") is None or market_data.get("1h") is None or market_data.get("4h") is None:
                         self.log.warning("⏳ Esperando datos completos (15m/1H/4H)...")
-                        self.last_5m_timestamp = last_closed_ts - 1  # Forzar reintento
+                        # NO resetear last_5m_timestamp: evita forzar fetch_market_state()
+                        # (7 requests) en cada iteración del loop cuando hay rate limit.
+                        # La próxima vela real disparará el refresh automáticamente.
                         time.sleep(10)
                         continue
                     self.cached_market_data = market_data
