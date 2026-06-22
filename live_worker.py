@@ -1139,7 +1139,7 @@ class MLLiveBotWorker:
 
                     # ts_timeout como string ISO para que save_internal_state no falle
                     from datetime import timezone as _tz
-                    ts_to = (datetime.now(_tz.utc) + pd.Timedelta(minutes=150)).isoformat()
+                    ts_to = (datetime.now(_tz.utc) + pd.Timedelta(minutes=getattr(self, "timeout_velas", 10) * 15)).isoformat()
                     self.posicion_actual = {
                         "qty"          : abs(pos_amt),
                         "side"         : side,
@@ -1409,13 +1409,13 @@ class MLLiveBotWorker:
                 if df_15m_cache is not None and len(df_15m_cache) >= 1:
                     last_open  = df_15m_cache.index[-1]
                     last_close = pd.Timestamp(last_open) + pd.Timedelta(minutes=15)
-                    ts_timeout = last_close + pd.Timedelta(minutes=10 * 15)
+                    ts_timeout = last_close + pd.Timedelta(minutes=getattr(self, "timeout_velas", 10) * 15)
                     if ts_timeout.tzinfo is None:
                         ts_timeout = ts_timeout.tz_localize(_tz.utc)
                 else:
-                    ts_timeout = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
+                    ts_timeout = datetime.now(_tz.utc) + pd.Timedelta(minutes=getattr(self, "timeout_velas", 10) * 15)
             except Exception:
-                ts_timeout = datetime.now(_tz.utc) + pd.Timedelta(minutes=150)
+                ts_timeout = datetime.now(_tz.utc) + pd.Timedelta(minutes=getattr(self, "timeout_velas", 10) * 15)
 
             self.posicion_actual = {
                 "qty"          : filled_qty,
@@ -1605,6 +1605,7 @@ class MLLiveBotWorker:
                         self.max_pos_size = float(self.ui_ref.ent_max.get().replace(",", "."))
                         self.factor_tp    = float(self.ui_ref.ent_tp.get().replace(",", "."))
                         self.factor_sl    = float(self.ui_ref.ent_sl.get().replace(",", "."))
+                        self.timeout_velas = int(float(self.ui_ref.ent_timeout.get())) if hasattr(self.ui_ref, "ent_timeout") else 10
 
                         if new_lev != self.leverage:
                             self.leverage = new_lev

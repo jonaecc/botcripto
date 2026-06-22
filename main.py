@@ -78,6 +78,7 @@ class HeadlessUIRef:
         self.ent_max = self._Widget(cfg.get("max_pos_size", 1500))
         self.ent_tp  = self._Widget(cfg.get("factor_tp",  3.50))
         self.ent_sl  = self._Widget(cfg.get("factor_sl",  1.00))
+        self.ent_timeout = self._Widget(cfg.get("timeout_velas", 10))
 
 
 # ─── Carga de config ──────────────────────────────────────────────────────────
