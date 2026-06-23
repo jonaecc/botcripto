@@ -373,13 +373,14 @@ def _get_tp_sl_summary(escenario_key: str, summary: dict,
         return (0.8, 0.4)
 
     if direccion == "LONG":
-        tp = max(mfe_u * factor_tp, 0.10)
         sl = max(mfe_d * factor_sl, 0.05)
+        tp = max(mfe_u * factor_tp, 0.10) if factor_tp and factor_tp > 0 else None
     else:
-        tp = max(mfe_d * factor_tp, 0.10)
         sl = max(mfe_u * factor_sl, 0.05)
+        tp = max(mfe_d * factor_tp, 0.10) if factor_tp and factor_tp > 0 else None
 
-    return min(round(tp, 4), 8.0), min(round(sl, 4), 3.0)
+    tp_final = min(round(tp, 4), 50.0) if tp is not None else None
+    return tp_final, min(round(sl, 4), 15.0)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1454,10 +1455,10 @@ class MLLiveBotWorker:
             # Calcular SL y TP desde el fill price
             if side == "buy":
                 sl_precio = fill_price * (1 - sl_pct / 100)
-                tp_precio = fill_price * (1 + tp_pct / 100)
+                tp_precio = fill_price * (1 + tp_pct / 100) if tp_pct else None
             else:
                 sl_precio = fill_price * (1 + sl_pct / 100)
-                tp_precio = fill_price * (1 - tp_pct / 100)
+                tp_precio = fill_price * (1 - tp_pct / 100) if tp_pct else None
 
             # Timestamp de timeout: anclado al cierre de la vela de señal
             # FIX 2 (v5): antes usaba datetime.now() + 150min desde el llenado,
