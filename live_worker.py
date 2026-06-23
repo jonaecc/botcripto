@@ -1299,44 +1299,52 @@ class MLLiveBotWorker:
             self.log.info(f"🛡️ SL colocado: {sl_p}")
 
             # ── TP: TAKE_PROFIT_MARKET via /fapi/v1/algoOrder ────────────────────
+            # FIX: reutilizar last_price ya obtenido al inicio (evita segundo fetch_ticker).
+            # FIX: try/except propio para que un fallo del TP sea visible independientemente
+            #      del SL, y no colapse el método entero dejando al SL como "no colocado".
+            tp_p = None
             if tp_precio_input is not None:
-                tp_price = float(tp_precio_input)
+                try:
+                    tp_price = float(tp_precio_input)
 
-                # Sanidad: ajustar si el TP cruzó el precio de mercado
-                ticker_tp  = self.exchange.fetch_ticker(self.symbol)
-                last_tp    = ticker_tp["last"]
-                if side == "buy":
-                    if tp_price <= last_tp: tp_price = last_tp * 1.001
-                else:
-                    if tp_price >= last_tp: tp_price = last_tp * 0.999
+                    # Sanidad: ajustar si el TP cruzó el precio de mercado
+                    # Usamos last_price ya obtenido arriba — sin segundo fetch_ticker.
+                    if side == "buy":
+                        if tp_price <= last_price: tp_price = last_price * 1.001
+                    else:
+                        if tp_price >= last_price: tp_price = last_price * 0.999
 
-                tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
+                    tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
 
-                tp_params = {
-                    "algoType"     : "CONDITIONAL",
-                    "symbol"       : symbol_clean,
-                    "side"         : opp_side,
-                    "type"         : "TAKE_PROFIT_MARKET",
-                    "triggerPrice" : str(tp_p),
-                    "closePosition": "true",
-                    "workingType"  : "CONTRACT_PRICE",
-                }
-                if getattr(self, "_hedge_mode", False):
-                    tp_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
+                    tp_params = {
+                        "algoType"     : "CONDITIONAL",
+                        "symbol"       : symbol_clean,
+                        "side"         : opp_side,
+                        "type"         : "TAKE_PROFIT_MARKET",
+                        "triggerPrice" : str(tp_p),
+                        "closePosition": "true",
+                        "workingType"  : "CONTRACT_PRICE",
+                    }
+                    if getattr(self, "_hedge_mode", False):
+                        tp_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
 
-                self.client._request_futures_api(
-                    'post', 'algoOrder', True, data=tp_params
-                )
-                self.log.info(f"🎯 TP colocado: {tp_p}")
+                    self.client._request_futures_api(
+                        'post', 'algoOrder', True, data=tp_params
+                    )
+                    self.log.info(f"🎯 TP colocado: {tp_p}")
+
+                except Exception as e_tp:
+                    self.log.error(f"❌ Error colocando TP: {e_tp}")
+                    tp_p = None   # marcar como no colocado
 
             self.log.success(
                 f"🛡️ Protecciones activas | SL={sl_p}"
-                + (f" | TP={tp_p}" if tp_precio_input is not None else "")
+                + (f" | TP={tp_p}" if tp_p is not None else " | TP=no colocado")
             )
             return True
 
         except Exception as e:
-            self.log.error(f"Error protecciones: {e}")
+            self.log.error(f"Error protecciones (SL): {e}")
             return False
 
     # ──────────────────────────────────────────────────────────────
