@@ -1170,10 +1170,12 @@ class MLLiveBotWorker:
                         still_open = next((p for p in pos_check if float(p["positionAmt"]) != 0), None)
                         if still_open:
                             self.log.warning("❗ Re-sincronizando protecciones (SL ausente confirmado)...")
+                            tp_para_resync = self.posicion_actual.get("tp_precio")
                             self.set_protections(
                                 lado_resync,
                                 self.posicion_actual["qty"],
                                 sl_para_resync,
+                                tp_precio_input=tp_para_resync,
                                 skip_cancel=True,   # no cancelar lo que no existe
                             )
             else:
@@ -1230,9 +1232,7 @@ class MLLiveBotWorker:
     def set_protections(self, side, qty, sl_precio_input, tp_precio_input=None,
                         skip_cancel: bool = False):
         """
-        Coloca SOLO el SL en el exchange.
-        Sin TP — el cierre ganador lo hace el timeout de 10 velas (150 min).
-        Resultado óptimo confirmado por barrido: PF 2.934, MDD 3.6%.
+        Coloca SL y TP en el exchange via POST /fapi/v1/algoOrder.
 
         skip_cancel=True: no cancela órdenes existentes antes de colocar el SL.
         Usar cuando audit_persistence ya confirmó que no hay SL (evita destruir
@@ -1296,7 +1296,43 @@ class MLLiveBotWorker:
             self.client._request_futures_api(
                 'post', 'algoOrder', True, data=algo_params
             )
-            self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
+            self.log.info(f"🛡️ SL colocado: {sl_p}")
+
+            # ── TP: TAKE_PROFIT_MARKET via /fapi/v1/algoOrder ────────────────────
+            if tp_precio_input is not None:
+                tp_price = float(tp_precio_input)
+
+                # Sanidad: ajustar si el TP cruzó el precio de mercado
+                ticker_tp  = self.exchange.fetch_ticker(self.symbol)
+                last_tp    = ticker_tp["last"]
+                if side == "buy":
+                    if tp_price <= last_tp: tp_price = last_tp * 1.001
+                else:
+                    if tp_price >= last_tp: tp_price = last_tp * 0.999
+
+                tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
+
+                tp_params = {
+                    "algoType"     : "CONDITIONAL",
+                    "symbol"       : symbol_clean,
+                    "side"         : opp_side,
+                    "type"         : "TAKE_PROFIT_MARKET",
+                    "triggerPrice" : str(tp_p),
+                    "closePosition": "true",
+                    "workingType"  : "CONTRACT_PRICE",
+                }
+                if getattr(self, "_hedge_mode", False):
+                    tp_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
+
+                self.client._request_futures_api(
+                    'post', 'algoOrder', True, data=tp_params
+                )
+                self.log.info(f"🎯 TP colocado: {tp_p}")
+
+            self.log.success(
+                f"🛡️ Protecciones activas | SL={sl_p}"
+                + (f" | TP={tp_p}" if tp_precio_input is not None else "")
+            )
             return True
 
         except Exception as e:
@@ -1407,11 +1443,13 @@ class MLLiveBotWorker:
                 )
                 return False
 
-            # Calcular precio de SL — sin TP (timeout de 10 velas lo reemplaza)
+            # Calcular SL y TP desde el fill price
             if side == "buy":
                 sl_precio = fill_price * (1 - sl_pct / 100)
+                tp_precio = fill_price * (1 + tp_pct / 100)
             else:
                 sl_precio = fill_price * (1 + sl_pct / 100)
+                tp_precio = fill_price * (1 - tp_pct / 100)
 
             # Timestamp de timeout: anclado al cierre de la vela de señal
             # FIX 2 (v5): antes usaba datetime.now() + 150min desde el llenado,
@@ -1436,6 +1474,8 @@ class MLLiveBotWorker:
                 "entry_price"  : fill_price,
                 "sl_precio"    : sl_precio,
                 "sl_pct"       : sl_pct,
+                "tp_precio"    : tp_precio,
+                "tp_pct"       : tp_pct,
                 "scenario"     : scenario,
                 "max_alcanzado": fill_price,
                 "be_activated" : False,
@@ -1443,7 +1483,7 @@ class MLLiveBotWorker:
                 "ts_timeout"   : ts_timeout,
             }
 
-            ok = self.set_protections(side, filled_qty, sl_precio)
+            ok = self.set_protections(side, filled_qty, sl_precio, tp_precio)
             if not ok:
                 self.log.critical("🚨 FALLO SL/TP post-entrada → cerrando posición")
                 try:
@@ -1460,7 +1500,7 @@ class MLLiveBotWorker:
             self.log.success(
                 f"✅ LIMIT llenada {'LONG' if side=='buy' else 'SHORT'} | "
                 f"fill={fill_price:.4f} | qty={filled_qty} | "
-                f"SL={sl_precio:.4f} | timeout={ts_timeout.strftime('%H:%M')} UTC | {scenario or ''}"
+                f"SL={sl_precio:.4f} | TP={tp_precio:.4f} | timeout={ts_timeout.strftime('%H:%M')} UTC | {scenario or ''}"
             )
             self.log_trade_export("ENTRY", side, filled_qty, fill_price, scenario=scenario)
             self.save_internal_state()
