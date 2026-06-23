@@ -1138,6 +1138,48 @@ class MLLiveBotWorker:
                             f"Revisar summary y estado guardado."
                         )
 
+                    # ── Reconstrucción de TP ────────────────────────────────────────
+                    # Mismo sistema de prioridades que el SL.
+                    # Sin esto, audit_persistence llama a set_protections con
+                    # tp_precio_input=None y el TP nunca se coloca tras un restart.
+                    TP_TYPES = {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+                    tp_p = None
+
+                    # Prioridad 1: leer desde algo orders activas
+                    for o in open_orders:
+                        o_type = o.get("orderType") or o.get("type", "")
+                        trig   = _sf(
+                            o.get("triggerPrice") or o.get("stopPrice") or o.get("price")
+                        )
+                        if trig and o_type in TP_TYPES:
+                            tp_p = trig
+                            break
+
+                    # Prioridad 2: recalcular desde summary con factores actuales
+                    # (única fuente fiable cuando no hay órdenes activas en el exchange)
+                    if tp_p is None and self.summary:
+                        scenario_saved  = (self.posicion_actual or {}).get("scenario")
+                        direccion_saved = "LONG" if side == "buy" else "SHORT"
+                        # Si no tenemos scenario guardado, no podemos recalcular — se omite TP
+                        if scenario_saved:
+                            tp_sl_recap = _get_tp_sl_summary(
+                                scenario_saved, self.summary, direccion_saved,
+                                self.factor_tp, self.factor_sl
+                            )
+                            if tp_sl_recap and tp_sl_recap[0] is not None:
+                                tp_pct_recap = tp_sl_recap[0]
+                                tp_p = (entry_p * (1 + tp_pct_recap / 100) if side == "buy"
+                                        else entry_p * (1 - tp_pct_recap / 100))
+                                self.log.warning(
+                                    f"⚠️ TP reconstruido desde summary escenario={scenario_saved} "
+                                    f"tp_pct={tp_pct_recap:.4f}% → tp={tp_p:.4f}"
+                                )
+                        else:
+                            self.log.warning(
+                                "⚠️ No hay scenario guardado — TP no puede reconstruirse. "
+                                "La posición se cerrará solo por SL o timeout."
+                            )
+
                     # ts_timeout como string ISO para que save_internal_state no falle
                     from datetime import timezone as _tz
                     ts_to = (datetime.now(_tz.utc) + pd.Timedelta(minutes=getattr(self, "timeout_velas", 10) * 15)).isoformat()
@@ -1146,6 +1188,7 @@ class MLLiveBotWorker:
                         "side"         : side,
                         "entry_price"  : entry_p,
                         "sl_precio"    : sl_p,
+                        "tp_precio"    : tp_p,
                         "max_alcanzado": entry_p,
                         "entry_balance": self.cache_balance,
                         "ts_timeout"   : ts_to,
