@@ -1261,28 +1261,41 @@ class MLLiveBotWorker:
                 except Exception:
                     pass
 
-            # positionSide: requerido si la cuenta está en Hedge Mode.
-            # En One-way Mode (default) se omite o se manda "BOTH".
-            # Lo leemos de self._position_mode, que se detecta en resync_session.
-            sl_params = {
-                "symbol"       : symbol_clean,
-                "side"         : opp_side,
-                "type"         : "STOP_MARKET",
-                "stopPrice"    : str(sl_p),   # nombre correcto en /fapi/v1/order
-                "closePosition": "true",       # string requerido por la API REST
-                "workingType"  : "CONTRACT_PRICE",
+            # ── FIX v7: POST /fapi/v1/algoOrder  ─────────────────────────────────
+            # Desde 2025-12-09 Binance migró las órdenes condicionales al Algo Service.
+            # STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT / TRAILING_STOP_MARKET
+            # deben enviarse a POST /fapi/v1/algoOrder.
+            # POST /fapi/v1/order devuelve -4120 para estos tipos.
+            #
+            # Parámetros según doc oficial (developers.binance.com):
+            #   algoType     = "CONDITIONAL"   (obligatorio, único valor soportado)
+            #   type         = "STOP_MARKET"
+            #   triggerPrice = precio de disparo (nombre correcto; stopPrice era /fapi/v1/order)
+            #   closePosition= "true"  → cierra toda la posición al dispararse
+            #                            no puede convivir con quantity ni reduceOnly
+            #   workingType  = "CONTRACT_PRICE" | "MARK_PRICE"
+            #   positionSide sólo si Hedge Mode: "LONG" o "SHORT"
+            #                con closePosition=true, NO se puede usar BUY en LONG side
+            #                ni SELL en SHORT side (doc: "cannot be used with BUY orders
+            #                in LONG position side")
+            algo_params = {
+                "algoType"    : "CONDITIONAL",
+                "symbol"      : symbol_clean,
+                "side"        : opp_side,
+                "type"        : "STOP_MARKET",
+                "triggerPrice": str(sl_p),
+                "closePosition": "true",
+                "workingType" : "CONTRACT_PRICE",
             }
             if getattr(self, "_hedge_mode", False):
-                # En Hedge Mode el SL de un LONG lo cierra con SELL SHORT,
-                # el de un SHORT con BUY LONG → positionSide opuesto al lado abierto
-                sl_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
+                # One-way: positionSide omitido (default BOTH)
+                # Hedge:   SL de LONG → side=SELL, positionSide=LONG
+                #          SL de SHORT→ side=BUY,  positionSide=SHORT
+                algo_params["positionSide"] = "LONG" if side == "buy" else "SHORT"
 
-            # FIX v6: reemplaza POST algoOrder (endpoint inexistente -> 404) por
-            # futures_create_order que rutea al endpoint estandar /fapi/v1/order.
-            # El endpoint algoOrder no existe para crear ordenes STOP_MARKET;
-            # su ausencia devolvia 404, set_protections retornaba False y
-            # execute_entry cerraba la posicion recien abierta en modo panico.
-            self.client.futures_create_order(**sl_params)
+            self.client._request_futures_api(
+                'post', 'algoOrder', True, data=algo_params
+            )
             self.log.success(f"🛡️ SL colocado: {sl_p} | cierre ganador por timeout 10 velas")
             return True
 
