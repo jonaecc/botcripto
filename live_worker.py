@@ -1300,20 +1300,44 @@ class MLLiveBotWorker:
             self.log.info(f"🛡️ SL colocado: {sl_p}")
 
             # ── TP: TAKE_PROFIT_MARKET via /fapi/v1/algoOrder ────────────────────
-            # FIX: reutilizar last_price ya obtenido al inicio (evita segundo fetch_ticker).
-            # FIX: try/except propio para que un fallo del TP sea visible independientemente
-            #      del SL, y no colapse el método entero dejando al SL como "no colocado".
+            # FIX #2: refrescar last_price justo antes del TP.
+            #   El SL puede tardar varios segundos en procesarse y el precio puede
+            #   haber cruzado el TP calculado sobre fill_price si el mercado se movió
+            #   a favor durante la espera del llenado de la orden LIMIT (hasta 30s).
+            #   Reutilizar last_price del inicio del método introduce ese race condition.
+            # FIX #3: reintentar TP una vez con precio ajustado en caso de -2021
+            #   (Order would immediately trigger). Loguear el error completo para
+            #   diagnóstico en lugar de silenciarlo con `tp_p = None`.
             tp_p = None
             if tp_precio_input is not None:
                 try:
+                    # Precio de mercado fresco — evita el race condition con el SL
+                    try:
+                        ticker_tp  = self.exchange.fetch_ticker(self.symbol)
+                        last_price_tp = float(ticker_tp["last"])
+                    except Exception:
+                        last_price_tp = last_price   # fallback al precio inicial
+
                     tp_price = float(tp_precio_input)
 
-                    # Sanidad: ajustar si el TP cruzó el precio de mercado
-                    # Usamos last_price ya obtenido arriba — sin segundo fetch_ticker.
+                    # Sanidad: ajustar si el TP cruzó el precio de mercado actual
+                    MIN_TP_DIST_PCT = 0.05   # al menos 0.05% de distancia del precio actual
                     if side == "buy":
-                        if tp_price <= last_price: tp_price = last_price * 1.001
+                        min_tp = last_price_tp * (1 + MIN_TP_DIST_PCT / 100)
+                        if tp_price <= last_price_tp:
+                            self.log.warning(
+                                f"⚠️ TP ({tp_price:.4f}) ≤ last_price ({last_price_tp:.4f}) "
+                                f"— ajustando a {min_tp:.4f}"
+                            )
+                            tp_price = min_tp
                     else:
-                        if tp_price >= last_price: tp_price = last_price * 0.999
+                        max_tp = last_price_tp * (1 - MIN_TP_DIST_PCT / 100)
+                        if tp_price >= last_price_tp:
+                            self.log.warning(
+                                f"⚠️ TP ({tp_price:.4f}) ≥ last_price ({last_price_tp:.4f}) "
+                                f"— ajustando a {max_tp:.4f}"
+                            )
+                            tp_price = max_tp
 
                     tp_p = self.exchange.price_to_precision(self.symbol, tp_price)
 
@@ -1335,8 +1359,32 @@ class MLLiveBotWorker:
                     self.log.info(f"🎯 TP colocado: {tp_p}")
 
                 except Exception as e_tp:
-                    self.log.error(f"❌ Error colocando TP: {e_tp}")
-                    tp_p = None   # marcar como no colocado
+                    err_str = str(e_tp)
+                    self.log.error(f"❌ Error colocando TP (params={tp_params if 'tp_params' in dir() else 'N/A'}): {e_tp}")
+                    # Reintento único si el error es -2021 (triggerPrice inmediato)
+                    # o -4061 (precio inválido): alejar el TP un tick más del precio actual
+                    if ("-2021" in err_str or "-4061" in err_str) and 'tp_params' in dir():
+                        try:
+                            # Ampliar 0.1% adicional respecto al precio actual
+                            retry_ticker  = self.exchange.fetch_ticker(self.symbol)
+                            retry_last    = float(retry_ticker["last"])
+                            if side == "buy":
+                                tp_retry = retry_last * 1.001
+                            else:
+                                tp_retry = retry_last * 0.999
+                            tp_params["triggerPrice"] = str(
+                                self.exchange.price_to_precision(self.symbol, tp_retry)
+                            )
+                            self.client._request_futures_api(
+                                'post', 'algoOrder', True, data=tp_params
+                            )
+                            tp_p = tp_params["triggerPrice"]
+                            self.log.info(f"🎯 TP colocado (reintento): {tp_p}")
+                        except Exception as e_tp2:
+                            self.log.error(f"❌ Error colocando TP (reintento): {e_tp2}")
+                            tp_p = None
+                    else:
+                        tp_p = None   # error no recuperable — marcar como no colocado
 
             self.log.success(
                 f"🛡️ Protecciones activas | SL={sl_p}"
@@ -1453,12 +1501,14 @@ class MLLiveBotWorker:
                 return False
 
             # Calcular SL y TP desde el fill price
+            # FIX: usar `is not None and > 0` en vez de `if tp_pct` para no
+            # descartar tp_pct válidos que sean float cercano a 0 por redondeo.
             if side == "buy":
                 sl_precio = fill_price * (1 - sl_pct / 100)
-                tp_precio = fill_price * (1 + tp_pct / 100) if tp_pct else None
+                tp_precio = fill_price * (1 + tp_pct / 100) if (tp_pct is not None and tp_pct > 0) else None
             else:
                 sl_precio = fill_price * (1 + sl_pct / 100)
-                tp_precio = fill_price * (1 - tp_pct / 100) if tp_pct else None
+                tp_precio = fill_price * (1 - tp_pct / 100) if (tp_pct is not None and tp_pct > 0) else None
 
             # Timestamp de timeout: anclado al cierre de la vela de señal
             # FIX 2 (v5): antes usaba datetime.now() + 150min desde el llenado,
