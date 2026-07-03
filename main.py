@@ -130,8 +130,14 @@ def main():
     log.info(f"  Factor TP:   {cfg['factor_tp']}")
     log.info(f"  Factor SL:   {cfg['factor_sl']}")
     log.info(f"  Models dir:  {cfg['models_dir']}")
-    log.info(f"  Demo mode:   {cfg.get('demo_mode', False)}")
     log.info(f"  Short:       {cfg.get('use_short', True)}")
+    log.info("═" * 60)
+    if cfg.get("demo_mode", False):
+        log.info("  🧪🧪🧪  DEMO MODE — Binance Futures TESTNET  🧪🧪🧪")
+        log.info("  Ninguna orden usa fondos reales. Requiere API keys de testnet.")
+    else:
+        log.critical("  ⚠️⚠️⚠️  LIVE MODE — DINERO REAL en Binance Futures  ⚠️⚠️⚠️")
+        log.critical("  Las órdenes que ejecute este bot usan fondos reales.")
     log.info("═" * 60)
 
     # Mostrar IP pública del servidor (útil para whitelist en Binance)
@@ -160,6 +166,7 @@ def main():
         model_prefix   = cfg.get("model_prefix", "ethusdt"),
         use_short      = cfg.get("use_short", True),
         demo_mode      = cfg.get("demo_mode", False),
+        tp_fijo_pct    = cfg.get("tp_fijo_pct"),
         ui_ref         = ui_ref,
     )
 
