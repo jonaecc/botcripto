@@ -4,7 +4,7 @@
     "secret_key": "",
     "symbol": "WLDUSDT",
     "leverage": 15,
-    "margen_pct": 35,
+    "margen_pct": 45,
     "max_pos_size": 15000,
     "factor_tp": 6.1,
     "factor_sl": 2.6,
