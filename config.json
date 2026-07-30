@@ -2,12 +2,12 @@
     "_comentario": "api_key y secret_key se leen de variables de entorno en Railway (BINANCE_API_KEY, BINANCE_SECRET_KEY)",
     "api_key": "",
     "secret_key": "",
-    "symbol": "WLDUSDT",
+    "symbol": "ETHUSDT",
     "leverage": 15,
     "margen_pct": 30,
     "max_pos_size": 15000,
-    "factor_tp": 6.1,
-    "factor_sl": 2.61,
+    "factor_tp": 3.5,
+    "factor_sl": 1.2,
     "tp_fijo_pct": null,
     "use_short": true,
     "demo_mode": false,
@@ -16,5 +16,5 @@
     "log_level": "INFO",
     "max_reinicios": 10,
     "espera_reinicio_seg": 60,
-    "timeout_velas": 10
+    "timeout_velas": 15
 }
