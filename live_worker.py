@@ -1336,9 +1336,7 @@ class MLLiveBotWorker:
                             )
             else:
                 if self.posicion_actual:
-                    self.log.success("📉 Posición cerrada externamente. Limpiando.")
-                    self.posicion_actual = None
-                    self.save_internal_state()
+                    self._handle_position_closed(source="audit")
 
         except Exception as e:
             if not self._handle_rate_limit_error(e):
@@ -1733,6 +1731,80 @@ class MLLiveBotWorker:
             return False
 
     # ──────────────────────────────────────────────────────────────
+    # MANEJO CENTRALIZADO DE CIERRE DE POSICIÓN
+    # ──────────────────────────────────────────────────────────────
+
+    def _handle_position_closed(self, source="monitor"):
+        """
+        Punto único de manejo de cierre de posición.
+        Calcula PnL, exporta trade, ejecuta circuit breaker y limpia el estado.
+        Llamado desde monitor_position y audit_persistence.
+        """
+        if not self.posicion_actual:
+            return
+
+        pos   = self.posicion_actual
+        side  = pos["side"]
+        entry = float(pos["entry_price"])
+        qty   = float(pos["qty"])
+        entry_balance = float(pos.get("entry_balance", 0.0))
+
+        try:
+            self._cancel_all_orders(self.get_clean_symbol())
+        except Exception:
+            pass
+
+        # Forzar sync inmediato del balance real
+        self.sync_balance(force=True)
+
+        costos = entry * qty * 0.0009   # aprox 2 lados
+
+        # Calcular PnL usando el balance real si tenemos entry_balance válido
+        if entry_balance > 0:
+            pnl_neto = self.cache_balance - entry_balance
+            pnl_bruto = pnl_neto + costos
+
+            # Deducir el precio de salida basado en el PnL real
+            if side == "buy":
+                precio_salida = entry + (pnl_bruto / qty)
+            else:
+                precio_salida = entry - (pnl_bruto / qty)
+        else:
+            # Fallback (no debería ocurrir, pero por seguridad)
+            precio_salida = entry
+            try:
+                symbol_clean = self.get_clean_symbol()
+                pos_info = self.client.futures_position_information(symbol=symbol_clean)
+                mark = float(next((p["markPrice"] for p in pos_info), 0))
+                if mark > 0:
+                    precio_salida = mark
+            except Exception:
+                pass
+
+            pnl_bruto = (
+                (precio_salida - entry) * qty if side == "buy"
+                else (entry - precio_salida) * qty
+            )
+            pnl_neto = pnl_bruto - costos
+
+        self.daily_pnl += pnl_neto
+
+        if pnl_neto > 0:
+            self.loss_streak = 0
+        else:
+            self.loss_streak += 1
+
+        self.log.success(f"📉 Posición cerrada ({source}) | PnL: ${pnl_neto:.4f} | racha SL: {self.loss_streak}")
+        self.log_trade_export(
+            "EXIT", side, qty, entry, precio_salida, pnl_neto,
+            scenario=pos.get("scenario")
+        )
+        self._manage_circuit_breaker()
+        self.posicion_actual = None
+        self.entry_lock      = False
+        self.save_internal_state()
+
+    # ──────────────────────────────────────────────────────────────
     # MONITOR DE POSICIÓN ABIERTA
     # ──────────────────────────────────────────────────────────────
 
@@ -1771,38 +1843,7 @@ class MLLiveBotWorker:
 
             if not active_pos:
                 # Posición cerrada (SL, TP, timeout o cierre manual)
-                try:
-                    self._cancel_all_orders(symbol_clean)
-                except Exception:
-                    pass
-
-                # Forzar sync inmediato del balance real
-                self.sync_balance(force=True)
-
-                precio_salida = float(r15["current"]["close"])
-                pnl_bruto     = (
-                    (precio_salida - entry) * pos["qty"] if side == "buy"
-                    else (entry - precio_salida) * pos["qty"]
-                )
-                costos   = entry * pos["qty"] * 0.0009   # aprox 2 lados
-                pnl_neto = pnl_bruto - costos
-
-                self.daily_pnl += pnl_neto
-
-                if pnl_neto > 0:
-                    self.loss_streak = 0
-                else:
-                    self.loss_streak += 1
-
-                self.log.success(f"📉 Posición cerrada | PnL: ${pnl_neto:.4f} | racha SL: {self.loss_streak}")
-                self.log_trade_export(
-                    "EXIT", side, pos["qty"], entry, precio_salida, pnl_neto,
-                    scenario=pos.get("scenario")
-                )
-                self._manage_circuit_breaker()
-                self.posicion_actual = None
-                self.entry_lock      = False
-                self.save_internal_state()
+                self._handle_position_closed(source="monitor")
                 return
 
             # 2. Cierre por timeout si sigue abierta
@@ -1858,9 +1899,6 @@ class MLLiveBotWorker:
 
         while self.is_running:
             try:
-                self.audit_persistence()
-                self.sync_balance()      # sincroniza balance real cada 60s
-
                 # ── Circuit breaker / cooldown ─────────────────────
                 if self.is_paused and self.lock_time:
                     ahora = datetime.now(timezone.utc)
@@ -1877,6 +1915,9 @@ class MLLiveBotWorker:
                 elif self.is_paused:
                     time.sleep(30)
                     continue
+
+                self.audit_persistence()
+                self.sync_balance()      # sincroniza balance real cada 60s
 
                 # ── Sincronizar parámetros desde UI ───────────────
                 if self.ui_ref:
